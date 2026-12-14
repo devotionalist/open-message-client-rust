@@ -30,7 +30,9 @@ co.ack_cumulative(msg.ledger_id, msg.entry_id as i64).await?;
 
 ## API (v0.1)
 
-`Client::connect` · `create_producer` / `Producer::send` · `subscribe` / `Consumer::flow` / `Client::receive` / `Consumer::ack_cumulative`
+`Client::connect` · `lookup` · `create_producer` / `Producer::send` · `subscribe` / `Consumer::flow` / `Client::receive` / `Consumer::ack_cumulative`
+
+**Retries** (default `max_retries=8`): `NotOwner` / `Fenced` / `Timeout` / `Unavailable` / `QuotaExceeded`. On `NotOwner`, the client Lookups the owner and reconnects (then re-opens the Producer on `send`). Prefer Proxy `service_url` so planned Drain is mostly absorbed at the edge.
 
 Do **not** claim exactly-once.
 

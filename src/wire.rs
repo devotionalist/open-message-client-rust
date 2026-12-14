@@ -1,3 +1,5 @@
+//! OM wire framing and retryable broker error codes.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -5,6 +7,52 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAGIC: u16 = 0x4F4D;
 pub const VERSION: u8 = 1;
+
+/// Wire `Header.type` values used by this client.
+pub mod types {
+    pub const CONNECT: &str = "Connect";
+    pub const LOOKUP: &str = "Lookup";
+    pub const PRODUCER: &str = "Producer";
+    pub const SEND: &str = "Send";
+    pub const SEND_RECEIPT: &str = "SendReceipt";
+    pub const SUBSCRIBE: &str = "Subscribe";
+    pub const FLOW: &str = "Flow";
+    pub const ACK: &str = "Ack";
+    pub const MESSAGE: &str = "Message";
+}
+
+/// Wire `brokerErr` / SendError `code` values.
+pub mod err {
+    pub const OK: &str = "OK";
+    pub const NOT_OWNER: &str = "NotOwner";
+    pub const FENCED: &str = "Fenced";
+    pub const TIMEOUT: &str = "Timeout";
+    pub const UNAVAILABLE: &str = "Unavailable";
+    pub const QUOTA_EXCEEDED: &str = "QuotaExceeded";
+    pub const AUTH_FAILED: &str = "AuthFailed";
+}
+
+/// JSON body field names.
+pub mod fields {
+    pub const TOPIC: &str = "topic";
+    pub const BROKER_URL: &str = "brokerUrl";
+    pub const PRODUCER_NAME: &str = "producerName";
+    pub const PRODUCER_ID: &str = "producerId";
+    pub const ENABLE_IDEMPOTENCY: &str = "enableIdempotency";
+    pub const SEQUENCE_ID: &str = "sequenceId";
+    pub const SUBSCRIPTION: &str = "subscription";
+    pub const MODE: &str = "mode";
+    pub const INITIAL_POSITION: &str = "initialPosition";
+    pub const CONSUMER_ID: &str = "consumerId";
+    pub const PERMITS: &str = "permits";
+    pub const LEDGER_ID: &str = "ledgerId";
+    pub const ENTRY_ID: &str = "entryId";
+    pub const CODE: &str = "code";
+    pub const PROTOCOL_VERSION: &str = "protocolVersion";
+    pub const CLIENT_VERSION: &str = "clientVersion";
+    pub const AUTH_TOKEN: &str = "authToken";
+    pub const CUMULATIVE: &str = "cumulative";
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +74,9 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// Encode one OM frame and write it to `w`.
+///
+/// Steps: serialize header JSON → write magic/version/total/header_len/header/payload → flush.
 pub async fn encode_write<W: AsyncWrite + Unpin>(
     w: &mut W,
     header: &Header,
@@ -48,6 +99,9 @@ pub async fn encode_write<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Read one OM frame from `r`.
+///
+/// Steps: read 7-byte prefix → validate magic/version/total → read body → parse header JSON + payload.
 pub async fn decode_read<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Frame> {
     let mut pref = [0u8; 7];
     r.read_exact(&mut pref).await?;
@@ -74,9 +128,25 @@ pub async fn decode_read<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Frame> {
     Ok(Frame { header, payload })
 }
 
+/// Whether a broker error code is safe for client retry / failover (design/21, user errors-and-retries).
+///
+/// Steps: match `code` against the fixed retryable set.
 pub fn retryable(code: &str) -> bool {
     matches!(
         code,
-        "NotOwner" | "Fenced" | "Timeout" | "Unavailable" | "QuotaExceeded"
+        err::NOT_OWNER | err::FENCED | err::TIMEOUT | err::UNAVAILABLE | err::QUOTA_EXCEEDED
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_set() {
+        assert!(retryable(err::NOT_OWNER));
+        assert!(retryable(err::TIMEOUT));
+        assert!(!retryable(err::AUTH_FAILED));
+        assert!(!retryable("TopicNotFound"));
+    }
 }
