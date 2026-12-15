@@ -65,6 +65,9 @@ struct Shared {
     wait: Mutex<HashMap<u64, oneshot::Sender<Frame>>>,
     inbox_tx: mpsc::Sender<Frame>,
     req: AtomicU64,
+    /// Pulsar-style: client-generated ids, unique within this client process / connection usage.
+    producer_id_gen: AtomicU64,
+    consumer_id_gen: AtomicU64,
     service_url: Mutex<String>,
     auth_token: String,
     max_retries: usize,
@@ -153,12 +156,21 @@ impl Shared {
         Ok(dial_addr(&url))
     }
 
-    /// Open a Producer on the current connection; returns `producerId`.
-    async fn open_producer(&self, topic: &str, name: &str, idempotent: bool) -> Result<u64> {
+    /// Open a Producer on the current connection with a client-generated `producerId`.
+    ///
+    /// Steps: send Producer with `producer_id` → require Success echo of the same id (or accept broker echo).
+    async fn open_producer(
+        &self,
+        topic: &str,
+        name: &str,
+        idempotent: bool,
+        producer_id: u64,
+    ) -> Result<u64> {
         let body = json!({
             fields::TOPIC: topic,
             fields::PRODUCER_NAME: name,
             fields::ENABLE_IDEMPOTENCY: idempotent,
+            fields::PRODUCER_ID: producer_id,
         });
         let fr = self.round_trip(types::PRODUCER, body, &[]).await?;
         if let Some(code) = fr.header.broker_err.as_deref() {
@@ -172,7 +184,7 @@ impl Shared {
             .as_ref()
             .and_then(|b| b.get(fields::PRODUCER_ID))
             .and_then(|v| v.as_u64())
-            .unwrap_or(0))
+            .unwrap_or(producer_id))
     }
 }
 
@@ -268,6 +280,8 @@ impl Client {
             wait: Mutex::new(HashMap::new()),
             inbox_tx,
             req: AtomicU64::new(0),
+            producer_id_gen: AtomicU64::new(0),
+            consumer_id_gen: AtomicU64::new(0),
             service_url: Mutex::new(cfg.service_url.clone()),
             auth_token: cfg.auth_token,
             max_retries: cfg.max_retries,
@@ -307,15 +321,20 @@ impl Client {
         name: &str,
         idempotent: bool,
     ) -> Result<Producer> {
+        let pid = self.shared.producer_id_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let mut last = None;
         for i in 0..self.shared.max_retries {
-            match self.shared.open_producer(topic, name, idempotent).await {
-                Ok(pid) => {
+            match self
+                .shared
+                .open_producer(topic, name, idempotent, pid)
+                .await
+            {
+                Ok(echo) => {
                     return Ok(Producer {
                         client: Arc::clone(&self.shared),
                         topic: topic.into(),
                         name: name.into(),
-                        producer_id: AtomicU64::new(pid),
+                        producer_id: AtomicU64::new(echo),
                         idempotent,
                         seq: AtomicU64::new(0),
                     });
@@ -339,6 +358,7 @@ impl Client {
     /// Steps (per attempt): Subscribe → retryable migrate if NotOwner → backoff → retry.
     pub async fn subscribe(&self, topic: &str, sub: &str, mode: &str) -> Result<Consumer> {
         let mode = if mode.is_empty() { MODE_EXCLUSIVE } else { mode };
+        let cid = self.shared.consumer_id_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let mut last = None;
         for i in 0..self.shared.max_retries {
             let body = json!({
@@ -346,6 +366,7 @@ impl Client {
                 fields::SUBSCRIPTION: sub,
                 fields::MODE: mode,
                 fields::INITIAL_POSITION: INITIAL_EARLIEST,
+                fields::CONSUMER_ID: cid,
             });
             match self.shared.round_trip(types::SUBSCRIBE, body, &[]).await {
                 Ok(fr) => {
@@ -360,16 +381,16 @@ impl Client {
                             return Err(Error::Protocol(format!("subscribe: {code}")));
                         }
                     }
-                    let cid = fr
+                    let echo = fr
                         .header
                         .body
                         .as_ref()
                         .and_then(|b| b.get(fields::CONSUMER_ID))
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
+                        .unwrap_or(cid);
                     return Ok(Consumer {
                         shared: Arc::clone(&self.shared),
-                        consumer_id: cid,
+                        consumer_id: echo,
                     });
                 }
                 Err(e) => {
@@ -485,12 +506,13 @@ impl Producer {
                                 .client
                                 .migrate_on_not_owner(&self.topic, err::NOT_OWNER)
                                 .await;
-                            if let Ok(pid) = self
+                            let pid = self.producer_id.load(Ordering::Relaxed);
+                            if let Ok(echo) = self
                                 .client
-                                .open_producer(&self.topic, &self.name, self.idempotent)
+                                .open_producer(&self.topic, &self.name, self.idempotent, pid)
                                 .await
                             {
-                                self.producer_id.store(pid, Ordering::Relaxed);
+                                self.producer_id.store(echo, Ordering::Relaxed);
                             }
                         }
                         last = Some(Error::Protocol(retry_code.into()));
