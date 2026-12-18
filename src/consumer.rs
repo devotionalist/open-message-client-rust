@@ -1,0 +1,206 @@
+//! Consumer API and per-topic wire reader.
+
+use crate::wire::{encode_write, err, fields, retryable, types, Header};
+use crate::{backoff, Client, Error, Message, Result, Shared, SharedExt, MODE_EXCLUSIVE, INITIAL_EARLIEST};
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+
+/// Receives from a logical topic (one wire session per physical shard; merged Receive).
+pub struct Consumer {
+    readers: Vec<(usize, TopicReader)>,
+    _clients: Vec<Client>,
+    inbox_rx: mpsc::Receiver<Result<Message>>,
+    _joins: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Client {
+    /// Open a wire consumer on one physical topic name.
+    pub(crate) async fn create_topic_reader(
+        &self,
+        topic: &str,
+        sub: &str,
+        mode: &str,
+    ) -> Result<TopicReader> {
+        let mode = if mode.is_empty() { MODE_EXCLUSIVE } else { mode };
+        let cid = self.shared.consumer_id_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut last = None;
+        for i in 0..self.shared.max_retries {
+            let body = json!({
+                fields::TOPIC: topic,
+                fields::SUBSCRIPTION: sub,
+                fields::MODE: mode,
+                fields::INITIAL_POSITION: INITIAL_EARLIEST,
+                fields::CONSUMER_ID: cid,
+            });
+            match self.shared.round_trip(types::SUBSCRIBE, body, &[]).await {
+                Ok(fr) => {
+                    if let Some(code) = fr.header.broker_err.as_deref() {
+                        if code != err::OK && !code.is_empty() {
+                            if retryable(code) {
+                                let _ = self.shared.migrate_on_not_owner(topic, code).await;
+                                last = Some(Error::Protocol(format!("subscribe: {code}")));
+                                tokio::time::sleep(backoff(i)).await;
+                                continue;
+                            }
+                            return Err(Error::Protocol(format!("subscribe: {code}")));
+                        }
+                    }
+                    let echo = fr
+                        .header
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.get(fields::CONSUMER_ID))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(cid);
+                    return Ok(TopicReader {
+                        shared: Arc::clone(&self.shared),
+                        consumer_id: echo,
+                    });
+                }
+                Err(e) => {
+                    last = Some(e);
+                    tokio::time::sleep(backoff(i)).await;
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::Protocol("subscribe failed".into())))
+    }
+
+    /// Subscribe to a logical topic via Proxy (design/14).
+    ///
+    /// Steps: open one wire Subscribe on the logical name; Proxy fans out / merges.
+    pub async fn subscribe(&self, topic: &str, sub: &str, mode: &str) -> Result<Consumer> {
+        let (tx, rx) = mpsc::channel::<Result<Message>>(64);
+        let rd = self.create_topic_reader(topic, sub, mode).await?;
+        let tx2 = tx.clone();
+        let topic2 = topic.to_string();
+        let shared = Arc::clone(&self.shared);
+        let join = tokio::spawn(async move {
+            loop {
+                match shared.receive_message().await {
+                    Ok(mut msg) => {
+                        msg.partition = Some(0);
+                        msg.topic = Some(topic2.clone());
+                        if tx2.send(Ok(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx2.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        drop(tx);
+        Ok(Consumer {
+            readers: vec![(0, rd)],
+            _clients: Vec::new(),
+            inbox_rx: rx,
+            _joins: vec![join],
+        })
+    }
+}
+
+impl Consumer {
+    pub fn num_partitions(&self) -> usize {
+        self.readers.len()
+    }
+
+    pub async fn flow(&self, permits: i32) -> Result<()> {
+        let n = self.readers.len() as i32;
+        if n == 0 {
+            return Err(Error::Protocol("consumer closed".into()));
+        }
+        if permits <= 0 {
+            return Ok(());
+        }
+        let each = permits / n;
+        let rem = permits % n;
+        for (i, (_, rd)) in self.readers.iter().enumerate() {
+            let mut p = each;
+            if i == 0 {
+                p += rem;
+            }
+            if p > 0 {
+                rd.flow(p).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn receive(&mut self) -> Result<Message> {
+        self.inbox_rx
+            .recv()
+            .await
+            .ok_or_else(|| Error::Protocol("consumer inbox closed".into()))?
+    }
+
+    pub async fn ack_cumulative(&self, msg: &Message) -> Result<()> {
+        let part = msg
+            .partition
+            .ok_or_else(|| Error::Protocol("message missing partition".into()))?;
+        let (_, rd) = self
+            .readers
+            .iter()
+            .find(|(i, _)| *i == part)
+            .ok_or_else(|| Error::Protocol(format!("shard {part} not found")))?;
+        rd.ack_cumulative(msg.ledger_id, msg.entry_id as i64).await
+    }
+}
+
+
+pub(crate) struct TopicReader {
+    shared: Arc<Shared>,
+    consumer_id: u64,
+}
+
+impl TopicReader {
+    pub async fn flow(&self, permits: i32) -> Result<()> {
+        let id = self.shared.req.fetch_add(1, Ordering::Relaxed) + 1;
+        let header = Header {
+            type_: types::FLOW.into(),
+            request_id: id,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                fields::CONSUMER_ID: self.consumer_id,
+                fields::PERMITS: permits
+            })),
+        };
+        let mut w = self.shared.writer.lock().await;
+        encode_write(&mut *w, &header, &[]).await?;
+        Ok(())
+    }
+
+    pub async fn ack_cumulative(&self, ledger_id: u64, entry_id: i64) -> Result<()> {
+        let id = self.shared.req.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.shared.wait.lock().await.insert(id, tx);
+        let header = Header {
+            type_: types::ACK.into(),
+            request_id: id,
+            correlation: None,
+            broker_err: None,
+            body: Some(json!({
+                fields::CONSUMER_ID: self.consumer_id,
+                fields::CUMULATIVE: {
+                    fields::LEDGER_ID: ledger_id,
+                    fields::ENTRY_ID: entry_id
+                }
+            })),
+        };
+        {
+            let mut w = self.shared.writer.lock().await;
+            encode_write(&mut *w, &header, &[]).await?;
+        }
+        match tokio::time::timeout(self.shared.request_timeout, rx).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(Error::Protocol("ack channel closed".into())),
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+}
+

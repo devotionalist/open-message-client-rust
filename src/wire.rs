@@ -43,6 +43,8 @@ pub mod fields {
     pub const PRODUCER_ID: &str = "producerId";
     pub const ENABLE_IDEMPOTENCY: &str = "enableIdempotency";
     pub const SEQUENCE_ID: &str = "sequenceId";
+    /// Optional Send routing key (Proxy: FNV-1a32 % N).
+    pub const PARTITION_KEY: &str = "partitionKey";
     pub const SUBSCRIPTION: &str = "subscription";
     pub const MODE: &str = "mode";
     pub const INITIAL_POSITION: &str = "initialPosition";

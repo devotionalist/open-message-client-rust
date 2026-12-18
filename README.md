@@ -14,40 +14,49 @@ User docs: [produce](https://github.com/devotionalist/open-message/blob/master/d
 open-message-client = { git = "https://github.com/devotionalist/open-message-client-rust" }
 ```
 
+## Layout
+
+| Module | Role |
+|---|---|
+| `lib` | Config, Client, Connect, Lookup, Message |
+| `admin` | Topic metadata + physical name mapping |
+| `producer` | `create_producer` / `send` / `send_with_key` |
+| `consumer` | `subscribe` / `flow` / `receive` / `ack` |
+| `router` | Key / round-robin routing |
+| `wire` | Framing |
+
+`create_producer` / `subscribe` use the **logical topic** on one Proxy session; partition fan-out is handled by Proxy.
+
 ## Usage
 
 ```rust
-use open_message_client::{Client, Config};
-use std::time::Duration;
+use open_message_client::{Client, Config, ProducerOptions};
 
 let mut cfg = Config::default();
-cfg.service_url = "om://proxy.example:6650".into(); // absolute Proxy URL
+cfg.service_url = "om://proxy.example:6650".into(); // required: Proxy only
+cfg.admin_url = "http://admin.example:8080".into();
 cfg.auth_token = std::env::var("OM_AUTH_TOKEN").unwrap_or_default();
-// Optional client batching (N messages → one ledger entry):
-// cfg.batch_linger = Duration::from_millis(10);
-// cfg.batch_max_messages = 32;
+// Batching ON by default. Opt out: cfg.disable_batching = true;
 let client = Client::connect(cfg).await?;
-let p = client.create_producer("tenant/ns/topic", "p1", true).await?;
+let p = client
+    .create_producer("tenant/ns/topic", "p1", true, ProducerOptions::default())
+    .await?;
 let mid = p.send(b"hello").await?;
-// mid.ledger_id, mid.entry_id, mid.batch_index
+p.send_with_key(Some(b"order-1"), b"payload").await?;
 p.flush().await;
-let co = client.subscribe("tenant/ns/topic", "sub", "Exclusive").await?;
+
+let mut co = client.subscribe("tenant/ns/topic", "sub", "Exclusive").await?;
 co.flow(10).await?;
-let msg = client.receive().await?;
-co.ack_cumulative(msg.ledger_id, msg.entry_id as i64).await?;
+let msg = co.receive().await?;
+co.ack_cumulative(&msg).await?;
 ```
-
-## BatchSend
-
-When `batch_linger > 0` or `batch_max_messages > 1`, `send` coalesces into wire `BatchSend`.
-The Broker packs N bodies into **one** ledger entry; receipts share `(ledgerId, entryId)` with `batchIndex`.
-Call `flush()` to drain a partial linger buffer.
 
 ## API (v0.1)
 
-`Client::connect` · `lookup` · `create_producer` / `Producer::send` / `flush` · `subscribe` / `Consumer::flow` / `Client::receive` / `Consumer::ack_cumulative`
+`Client::connect` · `lookup` · `create_producer` / `send` / `send_with_key` / `flush` · `subscribe` / `flow` / `receive` / `ack_cumulative` · `get_num_partitions`
 
-**Retries** (default `max_retries=8`): `NotOwner` / `Fenced` / `Timeout` / `Unavailable` / `QuotaExceeded`. On `NotOwner`, the client Lookups the owner and reconnects (then re-opens the Producer on `send`). Prefer Proxy `service_url` so planned Drain is mostly absorbed at the edge.
+**Retries** (default `max_retries=8`): `NotOwner` / `Fenced` / `Timeout` / `Unavailable` / `QuotaExceeded`.  
+`service_url` **must** be Proxy — do not dial Broker.
 
 Do **not** claim exactly-once.
 
