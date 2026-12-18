@@ -15,6 +15,9 @@ pub mod types {
     pub const PRODUCER: &str = "Producer";
     pub const SEND: &str = "Send";
     pub const SEND_RECEIPT: &str = "SendReceipt";
+    pub const BATCH_SEND: &str = "BatchSend";
+    pub const BATCH_SEND_RECEIPT: &str = "BatchSendReceipt";
+    pub const BATCH_SEND_ERROR: &str = "BatchSendError";
     pub const SUBSCRIBE: &str = "Subscribe";
     pub const FLOW: &str = "Flow";
     pub const ACK: &str = "Ack";
@@ -47,7 +50,12 @@ pub mod fields {
     pub const PERMITS: &str = "permits";
     pub const LEDGER_ID: &str = "ledgerId";
     pub const ENTRY_ID: &str = "entryId";
+    pub const BATCH_INDEX: &str = "batchIndex";
+    pub const MESSAGES: &str = "messages";
+    pub const RESULTS: &str = "results";
+    pub const PAYLOAD_LEN: &str = "payloadLen";
     pub const CODE: &str = "code";
+    pub const MESSAGE: &str = "message";
     pub const PROTOCOL_VERSION: &str = "protocolVersion";
     pub const CLIENT_VERSION: &str = "clientVersion";
     pub const AUTH_TOKEN: &str = "authToken";

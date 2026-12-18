@@ -45,6 +45,12 @@ pub struct Config {
     pub max_retries: usize,
     pub dial_timeout: Duration,
     pub request_timeout: Duration,
+    /// When >0, coalesce Sends into BatchSend (N messages → one ledger entry).
+    pub batch_linger: Duration,
+    /// Max messages per BatchSend (default 32 when batching).
+    pub batch_max_messages: usize,
+    /// Max total payload bytes per BatchSend (`0` = unlimited).
+    pub batch_max_bytes: usize,
 }
 
 impl Default for Config {
@@ -55,8 +61,33 @@ impl Default for Config {
             max_retries: 8,
             dial_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
+            batch_linger: Duration::ZERO,
+            batch_max_messages: 0,
+            batch_max_bytes: 0,
         }
     }
+}
+
+impl Config {
+    fn batching(&self) -> bool {
+        self.batch_linger > Duration::ZERO || self.batch_max_messages > 1
+    }
+
+    fn batch_max_messages_effective(&self) -> usize {
+        if self.batch_max_messages == 0 {
+            32
+        } else {
+            self.batch_max_messages.max(1)
+        }
+    }
+}
+
+/// Durable identity of a produced or consumed message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageId {
+    pub ledger_id: u64,
+    pub entry_id: u64,
+    pub batch_index: u32,
 }
 
 struct Shared {
@@ -73,6 +104,9 @@ struct Shared {
     max_retries: usize,
     dial_timeout: Duration,
     request_timeout: Duration,
+    batch_linger: Duration,
+    batch_max_messages: usize,
+    batch_max_bytes: usize,
 }
 
 pub struct Client {
@@ -274,6 +308,11 @@ impl Client {
                 .map_err(Error::Io)?;
         let (reader, writer) = tokio::io::split(stream);
         let (inbox_tx, inbox_rx) = mpsc::channel(256);
+        let batch_max_messages = if cfg.batching() {
+            cfg.batch_max_messages_effective()
+        } else {
+            0
+        };
         let shared = Arc::new(Shared {
             writer: Mutex::new(writer),
             read_task: Mutex::new(None),
@@ -287,6 +326,9 @@ impl Client {
             max_retries: cfg.max_retries,
             dial_timeout: cfg.dial_timeout,
             request_timeout: cfg.request_timeout,
+            batch_linger: cfg.batch_linger,
+            batch_max_messages,
+            batch_max_bytes: cfg.batch_max_bytes,
         });
         let handle = tokio::spawn(read_loop(reader, Arc::clone(&shared)));
         *shared.read_task.lock().await = Some(handle);
@@ -331,12 +373,15 @@ impl Client {
             {
                 Ok(echo) => {
                     return Ok(Producer {
-                        client: Arc::clone(&self.shared),
-                        topic: topic.into(),
-                        name: name.into(),
-                        producer_id: AtomicU64::new(echo),
-                        idempotent,
-                        seq: AtomicU64::new(0),
+                        inner: Arc::new(ProducerInner {
+                            client: Arc::clone(&self.shared),
+                            topic: topic.into(),
+                            name: name.into(),
+                            producer_id: AtomicU64::new(echo),
+                            idempotent,
+                            seq: AtomicU64::new(0),
+                            batch: Mutex::new(BatchState::default()),
+                        }),
                     });
                 }
                 Err(Error::Protocol(code)) if retryable(&code) => {
@@ -410,6 +455,10 @@ impl Client {
             .await
             .ok_or_else(|| Error::Protocol("inbox closed".into()))?;
         let body = fr.header.body.unwrap_or(Value::Null);
+        let batch_index = body
+            .get(fields::BATCH_INDEX)
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32);
         Ok(Message {
             ledger_id: body
                 .get(fields::LEDGER_ID)
@@ -419,6 +468,7 @@ impl Client {
                 .get(fields::ENTRY_ID)
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0),
+            batch_index,
             payload: fr.payload,
         })
     }
@@ -442,47 +492,244 @@ async fn read_loop(mut reader: ReadHalf<TcpStream>, shared: Arc<Shared>) {
     }
 }
 
-pub struct Producer {
+struct BatchItem {
+    seq: u64,
+    payload: Vec<u8>,
+    tx: oneshot::Sender<Result<MessageId>>,
+}
+
+#[derive(Default)]
+struct BatchState {
+    buf: Vec<BatchItem>,
+    bytes: usize,
+    flushing: bool,
+    linger_armed: bool,
+}
+
+struct ProducerInner {
     client: Arc<Shared>,
     topic: String,
     name: String,
     producer_id: AtomicU64,
     idempotent: bool,
     seq: AtomicU64,
+    batch: Mutex<BatchState>,
+}
+
+/// Producer handle (cloneable) with optional BatchSend linger.
+#[derive(Clone)]
+pub struct Producer {
+    inner: Arc<ProducerInner>,
 }
 
 impl Producer {
-    /// Send one message with retries; on NotOwner Lookup → reconnect → re-open Producer.
+    fn batching(&self) -> bool {
+        self.inner.client.batch_linger > Duration::ZERO
+            || self.inner.client.batch_max_messages > 1
+    }
+
+    /// Send one message. With batch linger / max messages, coalesces into BatchSend
+    /// (one ledger entry) and returns [`MessageId`] with `batch_index`.
+    pub async fn send(&self, payload: &[u8]) -> Result<MessageId> {
+        if !self.batching() {
+            return self.send_one(payload).await;
+        }
+        let (tx, rx) = oneshot::channel();
+        let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let max_msgs = self.inner.client.batch_max_messages.max(1);
+        let max_bytes = self.inner.client.batch_max_bytes;
+        let linger = self.inner.client.batch_linger;
+        let mut start_linger = false;
+        let flush_now;
+        {
+            let mut st = self.inner.batch.lock().await;
+            st.buf.push(BatchItem {
+                seq,
+                payload: payload.to_vec(),
+                tx,
+            });
+            st.bytes += payload.len();
+            flush_now = st.buf.len() >= max_msgs
+                || (max_bytes > 0 && st.bytes >= max_bytes);
+            if !flush_now && linger > Duration::ZERO && !st.linger_armed && !st.flushing {
+                st.linger_armed = true;
+                start_linger = true;
+            }
+        }
+        if flush_now {
+            self.clone().flush().await;
+        } else if start_linger {
+            let p = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(p.inner.client.batch_linger).await;
+                p.flush().await;
+            });
+        }
+        match rx.await {
+            Ok(r) => r,
+            Err(_) => Err(Error::Protocol("batch waiter dropped".into())),
+        }
+    }
+
+    /// Flush linger buffer (BatchSend). No-op when batching is off.
     ///
-    /// Steps (per attempt):
-    /// 1. Send with current `producer_id` / `sequence_id`.
-    /// 2. On SendReceipt → return ledger/entry ids.
-    /// 3. On retryable error: if NotOwner, migrate and `open_producer` again; backoff; retry same sequence.
-    pub async fn send(&self, payload: &[u8]) -> Result<(u64, u64)> {
-        let sequence_id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+    /// Steps: take the current buffer → BatchSend round-trip → complete waiters →
+    /// repeat while more messages were queued during the in-flight flush.
+    pub async fn flush(&self) {
+        if !self.batching() {
+            return;
+        }
+        loop {
+            let items = {
+                let mut st = self.inner.batch.lock().await;
+                st.linger_armed = false;
+                if st.buf.is_empty() || st.flushing {
+                    return;
+                }
+                st.flushing = true;
+                st.bytes = 0;
+                std::mem::take(&mut st.buf)
+            };
+            let result = self.batch_send_round_trip(&items).await;
+            {
+                let mut st = self.inner.batch.lock().await;
+                st.flushing = false;
+            }
+            match result {
+                Ok(results) => {
+                    let mut by_seq = HashMap::new();
+                    for r in results {
+                        by_seq.insert(r.0, r.1);
+                    }
+                    for (i, it) in items.into_iter().enumerate() {
+                        let id = by_seq.get(&it.seq).copied().unwrap_or(MessageId {
+                            ledger_id: 0,
+                            entry_id: 0,
+                            batch_index: i as u32,
+                        });
+                        let _ = it.tx.send(Ok(id));
+                    }
+                }
+                Err(e) => {
+                    for it in items {
+                        let _ = it.tx.send(Err(Error::Protocol(e.to_string())));
+                    }
+                }
+            }
+            let pending = {
+                let st = self.inner.batch.lock().await;
+                !st.buf.is_empty()
+            };
+            if !pending {
+                return;
+            }
+        }
+    }
+
+    async fn batch_send_round_trip(
+        &self,
+        items: &[BatchItem],
+    ) -> Result<Vec<(u64, MessageId)>> {
         let mut last = None;
-        for i in 0..self.client.max_retries {
-            let producer_id = self.producer_id.load(Ordering::Relaxed);
+        for i in 0..self.inner.client.max_retries {
+            let producer_id = self.inner.producer_id.load(Ordering::Relaxed);
+            let messages: Vec<Value> = items
+                .iter()
+                .map(|it| {
+                    json!({
+                        fields::SEQUENCE_ID: it.seq,
+                        fields::PAYLOAD_LEN: it.payload.len() as u32,
+                    })
+                })
+                .collect();
+            let mut payload = Vec::new();
+            for it in items {
+                payload.extend_from_slice(&it.payload);
+            }
             let body = json!({
                 fields::PRODUCER_ID: producer_id,
-                fields::SEQUENCE_ID: sequence_id,
+                fields::MESSAGES: messages,
             });
             match self
+                .inner
                 .client
-                .round_trip(types::SEND, body, payload)
+                .round_trip(types::BATCH_SEND, body, &payload)
                 .await
             {
-                Ok(fr) if fr.header.type_ == types::SEND_RECEIPT => {
+                Ok(fr)
+                    if fr.header.type_ == types::BATCH_SEND_RECEIPT
+                        || fr.header.type_ == types::BATCH_SEND_ERROR =>
+                {
                     let b = fr.header.body.unwrap_or(Value::Null);
-                    let lid = b
-                        .get(fields::LEDGER_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let eid = b
-                        .get(fields::ENTRY_ID)
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    return Ok((lid, eid));
+                    if fr.header.type_ == types::BATCH_SEND_ERROR {
+                        let code = b
+                            .get(fields::CODE)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let broker = fr.header.broker_err.as_deref().unwrap_or("");
+                        let retry_code = if retryable(code) {
+                            code
+                        } else if retryable(broker) {
+                            broker
+                        } else {
+                            ""
+                        };
+                        if !retry_code.is_empty() {
+                            if retry_code == err::NOT_OWNER {
+                                let _ = self
+                                    .inner
+                                    .client
+                                    .migrate_on_not_owner(&self.inner.topic, err::NOT_OWNER)
+                                    .await;
+                                let pid = self.inner.producer_id.load(Ordering::Relaxed);
+                                if let Ok(echo) = self
+                                    .inner
+                                    .client
+                                    .open_producer(
+                                        &self.inner.topic,
+                                        &self.inner.name,
+                                        self.inner.idempotent,
+                                        pid,
+                                    )
+                                    .await
+                                {
+                                    self.inner.producer_id.store(echo, Ordering::Relaxed);
+                                }
+                            }
+                            last = Some(Error::Protocol(retry_code.into()));
+                            tokio::time::sleep(backoff(i)).await;
+                            continue;
+                        }
+                        return Err(Error::Protocol(format!("batch send: {code}")));
+                    }
+                    let arr = b
+                        .get(fields::RESULTS)
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut out = Vec::with_capacity(arr.len());
+                    for el in arr {
+                        let seq = el
+                            .get(fields::SEQUENCE_ID)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let id = MessageId {
+                            ledger_id: el
+                                .get(fields::LEDGER_ID)
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            entry_id: el
+                                .get(fields::ENTRY_ID)
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            batch_index: el
+                                .get(fields::BATCH_INDEX)
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32,
+                        };
+                        out.push((seq, id));
+                    }
+                    return Ok(out);
                 }
                 Ok(fr) => {
                     let code = fr
@@ -503,16 +750,105 @@ impl Producer {
                     if !retry_code.is_empty() {
                         if retry_code == err::NOT_OWNER {
                             let _ = self
+                                .inner
                                 .client
-                                .migrate_on_not_owner(&self.topic, err::NOT_OWNER)
+                                .migrate_on_not_owner(&self.inner.topic, err::NOT_OWNER)
                                 .await;
-                            let pid = self.producer_id.load(Ordering::Relaxed);
+                            let pid = self.inner.producer_id.load(Ordering::Relaxed);
                             if let Ok(echo) = self
+                                .inner
                                 .client
-                                .open_producer(&self.topic, &self.name, self.idempotent, pid)
+                                .open_producer(
+                                    &self.inner.topic,
+                                    &self.inner.name,
+                                    self.inner.idempotent,
+                                    pid,
+                                )
                                 .await
                             {
-                                self.producer_id.store(echo, Ordering::Relaxed);
+                                self.inner.producer_id.store(echo, Ordering::Relaxed);
+                            }
+                        }
+                        last = Some(Error::Protocol(retry_code.into()));
+                        tokio::time::sleep(backoff(i)).await;
+                        continue;
+                    }
+                    return Err(Error::Protocol(format!("batch send: {code}")));
+                }
+                Err(e) => {
+                    last = Some(e);
+                    tokio::time::sleep(backoff(i)).await;
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::Protocol("batch send failed".into())))
+    }
+
+    async fn send_one(&self, payload: &[u8]) -> Result<MessageId> {
+        let sequence_id = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut last = None;
+        for i in 0..self.inner.client.max_retries {
+            let producer_id = self.inner.producer_id.load(Ordering::Relaxed);
+            let body = json!({
+                fields::PRODUCER_ID: producer_id,
+                fields::SEQUENCE_ID: sequence_id,
+            });
+            match self
+                .inner
+                .client
+                .round_trip(types::SEND, body, payload)
+                .await
+            {
+                Ok(fr) if fr.header.type_ == types::SEND_RECEIPT => {
+                    let b = fr.header.body.unwrap_or(Value::Null);
+                    return Ok(MessageId {
+                        ledger_id: b
+                            .get(fields::LEDGER_ID)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        entry_id: b
+                            .get(fields::ENTRY_ID)
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        batch_index: 0,
+                    });
+                }
+                Ok(fr) => {
+                    let code = fr
+                        .header
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.get(fields::CODE))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let broker = fr.header.broker_err.as_deref().unwrap_or("");
+                    let retry_code = if retryable(code) {
+                        code
+                    } else if retryable(broker) {
+                        broker
+                    } else {
+                        ""
+                    };
+                    if !retry_code.is_empty() {
+                        if retry_code == err::NOT_OWNER {
+                            let _ = self
+                                .inner
+                                .client
+                                .migrate_on_not_owner(&self.inner.topic, err::NOT_OWNER)
+                                .await;
+                            let pid = self.inner.producer_id.load(Ordering::Relaxed);
+                            if let Ok(echo) = self
+                                .inner
+                                .client
+                                .open_producer(
+                                    &self.inner.topic,
+                                    &self.inner.name,
+                                    self.inner.idempotent,
+                                    pid,
+                                )
+                                .await
+                            {
+                                self.inner.producer_id.store(echo, Ordering::Relaxed);
                             }
                         }
                         last = Some(Error::Protocol(retry_code.into()));
@@ -587,10 +923,12 @@ impl Consumer {
     }
 }
 
+/// Delivered payload with MessageID (`ledgerId`, `entryId`[, `batchIndex`]).
 #[derive(Debug, Clone)]
 pub struct Message {
     pub ledger_id: u64,
     pub entry_id: u64,
+    pub batch_index: Option<u32>,
     pub payload: Vec<u8>,
 }
 
