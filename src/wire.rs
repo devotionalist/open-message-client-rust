@@ -21,6 +21,7 @@ pub mod types {
     pub const SUBSCRIBE: &str = "Subscribe";
     pub const FLOW: &str = "Flow";
     pub const ACK: &str = "Ack";
+    pub const NACK: &str = "Nack";
     pub const MESSAGE: &str = "Message";
     pub const CLOSE_PRODUCER: &str = "CloseProducer";
     pub const CLOSE_CONSUMER: &str = "CloseConsumer";
@@ -37,6 +38,7 @@ pub mod err {
     pub const UNAVAILABLE: &str = "Unavailable";
     pub const QUOTA_EXCEEDED: &str = "QuotaExceeded";
     pub const AUTH_FAILED: &str = "AuthFailed";
+    pub const TOPIC_NOT_FOUND: &str = "TopicNotFound";
 }
 
 /// JSON body field names.
@@ -49,6 +51,12 @@ pub mod fields {
     pub const SEQUENCE_ID: &str = "sequenceId";
     /// Optional Send routing key (Proxy: FNV-1a32 % N).
     pub const PARTITION_KEY: &str = "partitionKey";
+    /// Optional Key_Shared sticky key on the message header.
+    pub const ORDERING_KEY: &str = "orderingKey";
+    /// Optional message properties map.
+    pub const PROPERTIES: &str = "properties";
+    /// BatchSend overflow: `messages[]` JSON rides in the payload prefix.
+    pub const MESSAGES_IN_PAYLOAD: &str = "messagesInPayload";
     pub const SUBSCRIPTION: &str = "subscription";
     pub const MODE: &str = "mode";
     pub const INITIAL_POSITION: &str = "initialPosition";
@@ -66,7 +74,19 @@ pub mod fields {
     pub const CLIENT_VERSION: &str = "clientVersion";
     pub const AUTH_TOKEN: &str = "authToken";
     pub const CUMULATIVE: &str = "cumulative";
+    pub const INDIVIDUAL: &str = "individual";
+    pub const REDELIVERY: &str = "redelivery";
+    pub const REQUIRE_EXISTING: &str = "requireExisting";
 }
+
+/// Platform property keys written when the SDK copies a message onto a DLQ topic.
+pub mod dlq_props {
+    pub const ORIGIN_TOPIC: &str = "om.originTopic";
+    pub const ORIGIN_MESSAGE_ID: &str = "om.originMessageId";
+}
+
+/// Default client DLQ `maxRedeliverCount` when the policy omits the limit.
+pub const DEFAULT_MAX_REDELIVER_COUNT: u32 = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +166,48 @@ pub async fn decode_read<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Frame> {
     Ok(Frame { header, payload })
 }
 
+/// Max JSON header bytes (`header_len` is u16).
+pub const HEADER_JSON_MAX: usize = 0xffff;
+
+/// Build BatchSend body + payload, spilling `messages[]` when the header would exceed [`HEADER_JSON_MAX`].
+///
+/// Steps:
+/// 1. Prefer `{producerId, messages}` with concatenated bodies as payload.
+/// 2. If the encoded header JSON would overflow, return `{producerId, messagesInPayload:true}`
+///    and payload `meta_len(u32 BE) | messages JSON | concatenated bodies`.
+pub fn batch_send_parts(
+    request_id: u64,
+    producer_id: u64,
+    messages: Vec<Value>,
+    concat: Vec<u8>,
+) -> (Value, Vec<u8>) {
+    let body = serde_json::json!({
+        fields::PRODUCER_ID: producer_id,
+        fields::MESSAGES: messages.clone(),
+    });
+    let header = Header {
+        type_: types::BATCH_SEND.into(),
+        request_id,
+        correlation: None,
+        broker_err: None,
+        body: Some(body.clone()),
+    };
+    let hb = serde_json::to_vec(&header).unwrap_or_default();
+    if hb.len() <= HEADER_JSON_MAX {
+        return (body, concat);
+    }
+    let meta = serde_json::to_vec(&messages).unwrap_or_default();
+    let mut payload = Vec::with_capacity(4 + meta.len() + concat.len());
+    payload.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&meta);
+    payload.extend_from_slice(&concat);
+    let slim = serde_json::json!({
+        fields::PRODUCER_ID: producer_id,
+        fields::MESSAGES_IN_PAYLOAD: true,
+    });
+    (slim, payload)
+}
+
 /// Whether a broker error code is safe for client retry / failover (design/21, user errors-and-retries).
 ///
 /// Steps: match `code` against the fixed retryable set.
@@ -165,6 +227,6 @@ mod tests {
         assert!(retryable(err::NOT_OWNER));
         assert!(retryable(err::TIMEOUT));
         assert!(!retryable(err::AUTH_FAILED));
-        assert!(!retryable("TopicNotFound"));
+        assert!(!retryable(err::TOPIC_NOT_FOUND));
     }
 }

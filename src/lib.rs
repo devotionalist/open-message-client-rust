@@ -13,14 +13,14 @@ mod reconnect;
 mod router;
 mod wire;
 
-pub use consumer::Consumer;
+pub use consumer::{Consumer, DeadLetterPolicy};
 pub use producer::{Producer, ProducerOptions};
 pub use router::{
     fnv1a32, MessageRouter, MessageRoutingMode, RoundRobinRouter, SinglePartitionRouter,
 };
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -122,6 +122,16 @@ impl Config {
     }
 }
 
+/// Durable header carried with a business message (design 21 §4.2.1).
+///
+/// Frame `request_id` is hop-local and is not part of this header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageHeader {
+    pub partition_key: Option<String>,
+    pub ordering_key: Option<String>,
+    pub properties: BTreeMap<String, String>,
+}
+
 /// Durable identity of a produced or consumed message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageId {
@@ -165,6 +175,7 @@ pub(crate) struct LiveProducer {
     pub topic: String,
     pub name: String,
     pub idempotent: bool,
+    pub require_existing: bool,
 }
 
 /// Consumer identity remembered for session restore after reconnect.
@@ -305,6 +316,7 @@ pub(crate) trait SharedExt {
         name: &str,
         idempotent: bool,
         producer_id: u64,
+        require_existing: bool,
     ) -> Result<u64>;
     async fn reconnect_arc(self: &Arc<Self>, addr: &str) -> Result<()>;
     async fn migrate_on_not_owner(self: &Arc<Self>, topic: &str, code: &str) -> Result<()>;
@@ -376,13 +388,17 @@ impl SharedExt for Shared {
         name: &str,
         idempotent: bool,
         producer_id: u64,
+        require_existing: bool,
     ) -> Result<u64> {
-        let body = json!({
+        let mut body = json!({
             fields::TOPIC: topic,
             fields::PRODUCER_NAME: name,
             fields::ENABLE_IDEMPOTENCY: idempotent,
             fields::PRODUCER_ID: producer_id,
         });
+        if require_existing {
+            body[fields::REQUIRE_EXISTING] = json!(true);
+        }
         let fr = self.round_trip(types::PRODUCER, body, &[]).await?;
         if let Some(code) = fr.header.broker_err.as_deref() {
             if code != err::OK && !code.is_empty() {
@@ -582,6 +598,7 @@ impl Shared {
                 fields::PRODUCER_NAME: p.name,
                 fields::ENABLE_IDEMPOTENCY: p.idempotent,
                 fields::PRODUCER_ID: id,
+                fields::REQUIRE_EXISTING: p.require_existing,
             });
             let fr = self.round_trip_once(types::PRODUCER, body, &[]).await?;
             if let Some(code) = fr.header.broker_err.as_deref() {
@@ -763,7 +780,7 @@ impl Shared {
     }
 }
 
-/// Decode a Message frame into the public [`Message`] shape (ledger/entry/batchIndex + payload).
+/// Decode a Message frame into the public [`Message`] shape (id + header + payload).
 pub(crate) fn message_from_frame(fr: Frame) -> Message {
     let body = fr.header.body.unwrap_or(Value::Null);
     let batch_index = body
@@ -781,8 +798,53 @@ pub(crate) fn message_from_frame(fr: Frame) -> Message {
             .unwrap_or(0),
         batch_index,
         payload: fr.payload,
+        header: header_from_body(&body),
         topic: None,
         partition: None,
+        redelivery: body
+            .get(fields::REDELIVERY)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32,
+    }
+}
+
+/// Parse optional message-header fields from a JSON body object.
+pub(crate) fn header_from_body(body: &Value) -> MessageHeader {
+    let partition_key = body
+        .get(fields::PARTITION_KEY)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let ordering_key = body
+        .get(fields::ORDERING_KEY)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let mut properties = BTreeMap::new();
+    if let Some(obj) = body.get(fields::PROPERTIES).and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                properties.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    MessageHeader {
+        partition_key,
+        ordering_key,
+        properties,
+    }
+}
+
+/// Write non-empty header fields onto a Send / BatchSend item JSON object.
+pub(crate) fn write_header_fields(body: &mut Value, header: &MessageHeader) {
+    if let Some(k) = header.partition_key.as_deref().filter(|s| !s.is_empty()) {
+        body[fields::PARTITION_KEY] = json!(k);
+    }
+    if let Some(k) = header.ordering_key.as_deref().filter(|s| !s.is_empty()) {
+        body[fields::ORDERING_KEY] = json!(k);
+    }
+    if !header.properties.is_empty() {
+        body[fields::PROPERTIES] = json!(header.properties);
     }
 }
 
@@ -827,10 +889,14 @@ pub struct Message {
     pub entry_id: u64,
     pub batch_index: Option<u32>,
     pub payload: Vec<u8>,
+    /// Persisted message header (empty when the producer sent none).
+    pub header: MessageHeader,
     /// Physical topic that delivered this message.
     pub topic: Option<String>,
     /// Shard index within the logical topic (Some(0) when single-shard).
     pub partition: Option<usize>,
+    /// Broker redelivery count (0 on first delivery).
+    pub redelivery: u32,
 }
 
 #[cfg(test)]

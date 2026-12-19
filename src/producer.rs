@@ -1,10 +1,10 @@
 //! Producer API and per-topic wire writer.
 
 use crate::router::{MessageRouter, MessageRoutingMode}; // MessageRouter kept for ProducerOptions API
-use crate::wire::{err, fields, retryable, types};
+use crate::wire::{batch_send_parts, err, fields, retryable, types};
 use crate::{
-    backoff, retry_deadline, retry_pending, Client, Error, LiveProducer, MessageId, Result, Shared,
-    SharedExt,
+    backoff, retry_deadline, retry_pending, write_header_fields, Client, Error, LiveProducer,
+    MessageHeader, MessageId, Result, Shared, SharedExt,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -23,8 +23,8 @@ pub struct ProducerOptions {
 
 /// Publishes to a logical topic over a single Proxy session (design/14).
 pub struct Producer {
-    writers: Vec<TopicWriter>,
-    _clients: Vec<Client>,
+    pub(crate) writers: Vec<TopicWriter>,
+    pub(crate) _clients: Vec<Client>,
 }
 
 impl Client {
@@ -35,6 +35,18 @@ impl Client {
         name: &str,
         idempotent: bool,
     ) -> Result<TopicWriter> {
+        self.create_topic_writer_existing(topic, name, idempotent, false)
+            .await
+    }
+
+    /// Open a Producer; when `require_existing` is true a missing topic returns TopicNotFound.
+    pub(crate) async fn create_topic_writer_existing(
+        &self,
+        topic: &str,
+        name: &str,
+        idempotent: bool,
+        require_existing: bool,
+    ) -> Result<TopicWriter> {
         let pid = self.shared.producer_id_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let mut last = None;
         let deadline = retry_deadline(self.shared.retry_timeout);
@@ -44,7 +56,7 @@ impl Client {
             i += 1;
             match self
                 .shared
-                .open_producer(topic, name, idempotent, pid)
+                .open_producer(topic, name, idempotent, pid, require_existing)
                 .await
             {
                 Ok(echo) => {
@@ -55,6 +67,7 @@ impl Client {
                                 topic: topic.into(),
                                 name: name.into(),
                                 idempotent,
+                                require_existing,
                             },
                         )
                         .await;
@@ -65,6 +78,7 @@ impl Client {
                             name: name.into(),
                             producer_id: AtomicU64::new(echo),
                             idempotent,
+                            require_existing,
                             seq: AtomicU64::new(0),
                             batch: Mutex::new(BatchState::default()),
                         }),
@@ -125,6 +139,21 @@ impl Producer {
         self.writers[0].send_keyed(key_s, payload).await
     }
 
+    /// Publish `payload` with a durable [`MessageHeader`].
+    ///
+    /// Steps: keyed messages skip local batching; otherwise the header rides each BatchSend item.
+    /// The Broker persists the header and consume / redelivery / DLQ return it unchanged.
+    pub async fn send_with_header(
+        &self,
+        header: MessageHeader,
+        payload: &[u8],
+    ) -> Result<MessageId> {
+        if self.writers.is_empty() {
+            return Err(Error::Protocol("producer closed".into()));
+        }
+        self.writers[0].send_with_header(header, payload).await
+    }
+
     pub async fn flush(&self) {
         for w in &self.writers {
             w.flush().await;
@@ -146,6 +175,7 @@ impl Producer {
 
 struct BatchItem {
     seq: u64,
+    header: MessageHeader,
     payload: Vec<u8>,
     tx: oneshot::Sender<Result<MessageId>>,
 }
@@ -164,6 +194,7 @@ struct TopicWriterInner {
     name: String,
     producer_id: AtomicU64,
     idempotent: bool,
+    require_existing: bool,
     seq: AtomicU64,
     batch: Mutex<BatchState>,
 }
@@ -186,8 +217,26 @@ impl TopicWriter {
 
     /// Send with optional `partitionKey` (Proxy routes; keyed skips local batching).
     pub async fn send_keyed(&self, key: Option<&str>, payload: &[u8]) -> Result<MessageId> {
-        if key.map(|k| !k.is_empty()).unwrap_or(false) || !self.batching() {
-            return self.send_one(key, payload).await;
+        let header = MessageHeader {
+            partition_key: key.filter(|k| !k.is_empty()).map(|s| s.to_string()),
+            ..Default::default()
+        };
+        self.send_with_header(header, payload).await
+    }
+
+    /// Send with a durable message header. Non-empty `partitionKey` skips local batching.
+    pub async fn send_with_header(
+        &self,
+        header: MessageHeader,
+        payload: &[u8],
+    ) -> Result<MessageId> {
+        let keyed = header
+            .partition_key
+            .as_deref()
+            .map(|k| !k.is_empty())
+            .unwrap_or(false);
+        if keyed || !self.batching() {
+            return self.send_one(&header, payload).await;
         }
         let (tx, rx) = oneshot::channel();
         let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -200,6 +249,7 @@ impl TopicWriter {
             let mut st = self.inner.batch.lock().await;
             st.buf.push(BatchItem {
                 seq,
+                header,
                 payload: payload.to_vec(),
                 tx,
             });
@@ -291,20 +341,19 @@ impl TopicWriter {
             let messages: Vec<Value> = items
                 .iter()
                 .map(|it| {
-                    json!({
+                    let mut m = json!({
                         fields::SEQUENCE_ID: it.seq,
                         fields::PAYLOAD_LEN: it.payload.len() as u32,
-                    })
+                    });
+                    write_header_fields(&mut m, &it.header);
+                    m
                 })
                 .collect();
-            let mut payload = Vec::new();
+            let mut concat = Vec::new();
             for it in items {
-                payload.extend_from_slice(&it.payload);
+                concat.extend_from_slice(&it.payload);
             }
-            let body = json!({
-                fields::PRODUCER_ID: producer_id,
-                fields::MESSAGES: messages,
-            });
+            let (body, payload) = batch_send_parts(0, producer_id, messages, concat);
             match self
                 .inner
                 .client
@@ -342,6 +391,7 @@ impl TopicWriter {
                                         &self.inner.name,
                                         self.inner.idempotent,
                                         pid,
+                                        self.inner.require_existing,
                                     )
                                     .await
                                 {
@@ -415,6 +465,7 @@ impl TopicWriter {
                                     &self.inner.name,
                                     self.inner.idempotent,
                                     pid,
+                                    self.inner.require_existing,
                                 )
                                 .await
                             {
@@ -436,7 +487,7 @@ impl TopicWriter {
         Err(last.unwrap_or_else(|| Error::Protocol("batch send failed".into())))
     }
 
-    async fn send_one(&self, key: Option<&str>, payload: &[u8]) -> Result<MessageId> {
+    async fn send_one(&self, header: &MessageHeader, payload: &[u8]) -> Result<MessageId> {
         let sequence_id = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut last = None;
         let deadline = retry_deadline(self.inner.client.retry_timeout);
@@ -449,9 +500,7 @@ impl TopicWriter {
                 fields::PRODUCER_ID: producer_id,
                 fields::SEQUENCE_ID: sequence_id,
             });
-            if let Some(k) = key.filter(|s| !s.is_empty()) {
-                body[fields::PARTITION_KEY] = json!(k);
-            }
+            write_header_fields(&mut body, header);
             match self
                 .inner
                 .client
@@ -504,6 +553,7 @@ impl TopicWriter {
                                     &self.inner.name,
                                     self.inner.idempotent,
                                     pid,
+                                    self.inner.require_existing,
                                 )
                                 .await
                             {
