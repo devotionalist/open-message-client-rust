@@ -22,6 +22,10 @@ pub mod types {
     pub const FLOW: &str = "Flow";
     pub const ACK: &str = "Ack";
     pub const MESSAGE: &str = "Message";
+    pub const CLOSE_PRODUCER: &str = "CloseProducer";
+    pub const CLOSE_CONSUMER: &str = "CloseConsumer";
+    pub const CLOSE_PRODUCER_SUCCESS: &str = "CloseProducerSuccess";
+    pub const CLOSE_CONSUMER_SUCCESS: &str = "CloseConsumerSuccess";
 }
 
 /// Wire `brokerErr` / SendError `code` values.
@@ -92,9 +96,13 @@ pub async fn encode_write<W: AsyncWrite + Unpin>(
     header: &Header,
     payload: &[u8],
 ) -> io::Result<()> {
-    let hb = serde_json::to_vec(header).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let hb =
+        serde_json::to_vec(header).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if hb.len() > 0xffff {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "header too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "header too large",
+        ));
     }
     let total = 2 + hb.len() + payload.len();
     let mut pref = [0u8; 7];

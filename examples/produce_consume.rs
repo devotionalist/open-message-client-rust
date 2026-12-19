@@ -17,7 +17,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::connect(cfg).await?;
 
     let p = client
-        .create_producer(&topic, "demo-producer-rust", true, ProducerOptions::default())
+        .create_producer(
+            &topic,
+            "demo-producer-rust",
+            true,
+            ProducerOptions::default(),
+        )
         .await?;
     let mid = p.send(b"hello-open-message").await?;
     println!(

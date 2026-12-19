@@ -2,7 +2,10 @@
 
 use crate::router::{MessageRouter, MessageRoutingMode}; // MessageRouter kept for ProducerOptions API
 use crate::wire::{err, fields, retryable, types};
-use crate::{backoff, Client, Error, MessageId, Result, Shared, SharedExt};
+use crate::{
+    backoff, retry_deadline, retry_pending, Client, Error, LiveProducer, MessageId, Result, Shared,
+    SharedExt,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,13 +37,27 @@ impl Client {
     ) -> Result<TopicWriter> {
         let pid = self.shared.producer_id_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let mut last = None;
-        for i in 0..self.shared.max_retries {
+        let deadline = retry_deadline(self.shared.retry_timeout);
+        let mut i = 0usize;
+        while retry_pending(deadline) {
+            let attempt = i;
+            i += 1;
             match self
                 .shared
                 .open_producer(topic, name, idempotent, pid)
                 .await
             {
                 Ok(echo) => {
+                    self.shared
+                        .remember_producer(
+                            echo,
+                            LiveProducer {
+                                topic: topic.into(),
+                                name: name.into(),
+                                idempotent,
+                            },
+                        )
+                        .await;
                     return Ok(TopicWriter {
                         inner: Arc::new(TopicWriterInner {
                             client: Arc::clone(&self.shared),
@@ -56,11 +73,11 @@ impl Client {
                 Err(Error::Protocol(code)) if retryable(&code) => {
                     let _ = self.shared.migrate_on_not_owner(topic, &code).await;
                     last = Some(Error::Protocol(code));
-                    tokio::time::sleep(backoff(i)).await;
+                    tokio::time::sleep(backoff(attempt)).await;
                 }
                 Err(e) => {
                     last = Some(e);
-                    tokio::time::sleep(backoff(i)).await;
+                    tokio::time::sleep(backoff(attempt)).await;
                 }
             }
         }
@@ -113,8 +130,19 @@ impl Producer {
             w.flush().await;
         }
     }
-}
 
+    /// Flush linger buffers, send CloseProducer, and drop local writers.
+    ///
+    /// Steps: flush each writer → CloseProducer on the Client session → clear writers.
+    /// The Client TCP stays open for other producers/consumers.
+    pub async fn close(&mut self) {
+        self.flush().await;
+        for w in self.writers.drain(..) {
+            let id = w.inner.producer_id.load(Ordering::Relaxed);
+            let _ = w.inner.client.close_producer_wire(id).await;
+        }
+    }
+}
 
 struct BatchItem {
     seq: u64,
@@ -176,8 +204,7 @@ impl TopicWriter {
                 tx,
             });
             st.bytes += payload.len();
-            flush_now = st.buf.len() >= max_msgs
-                || (max_bytes > 0 && st.bytes >= max_bytes);
+            flush_now = st.buf.len() >= max_msgs || (max_bytes > 0 && st.bytes >= max_bytes);
             if !flush_now && linger > Duration::ZERO && !st.linger_armed && !st.flushing {
                 st.linger_armed = true;
                 start_linger = true;
@@ -253,12 +280,13 @@ impl TopicWriter {
         }
     }
 
-    async fn batch_send_round_trip(
-        &self,
-        items: &[BatchItem],
-    ) -> Result<Vec<(u64, MessageId)>> {
+    async fn batch_send_round_trip(&self, items: &[BatchItem]) -> Result<Vec<(u64, MessageId)>> {
         let mut last = None;
-        for i in 0..self.inner.client.max_retries {
+        let deadline = retry_deadline(self.inner.client.retry_timeout);
+        let mut i = 0usize;
+        while retry_pending(deadline) {
+            let attempt = i;
+            i += 1;
             let producer_id = self.inner.producer_id.load(Ordering::Relaxed);
             let messages: Vec<Value> = items
                 .iter()
@@ -289,10 +317,7 @@ impl TopicWriter {
                 {
                     let b = fr.header.body.unwrap_or(Value::Null);
                     if fr.header.type_ == types::BATCH_SEND_ERROR {
-                        let code = b
-                            .get(fields::CODE)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let code = b.get(fields::CODE).and_then(|v| v.as_str()).unwrap_or("");
                         let broker = fr.header.broker_err.as_deref().unwrap_or("");
                         let retry_code = if retryable(code) {
                             code
@@ -324,7 +349,7 @@ impl TopicWriter {
                                 }
                             }
                             last = Some(Error::Protocol(retry_code.into()));
-                            tokio::time::sleep(backoff(i)).await;
+                            tokio::time::sleep(backoff(attempt)).await;
                             continue;
                         }
                         return Err(Error::Protocol(format!("batch send: {code}")));
@@ -397,14 +422,14 @@ impl TopicWriter {
                             }
                         }
                         last = Some(Error::Protocol(retry_code.into()));
-                        tokio::time::sleep(backoff(i)).await;
+                        tokio::time::sleep(backoff(attempt)).await;
                         continue;
                     }
                     return Err(Error::Protocol(format!("batch send: {code}")));
                 }
                 Err(e) => {
                     last = Some(e);
-                    tokio::time::sleep(backoff(i)).await;
+                    tokio::time::sleep(backoff(attempt)).await;
                 }
             }
         }
@@ -414,7 +439,11 @@ impl TopicWriter {
     async fn send_one(&self, key: Option<&str>, payload: &[u8]) -> Result<MessageId> {
         let sequence_id = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut last = None;
-        for i in 0..self.inner.client.max_retries {
+        let deadline = retry_deadline(self.inner.client.retry_timeout);
+        let mut i = 0usize;
+        while retry_pending(deadline) {
+            let attempt = i;
+            i += 1;
             let producer_id = self.inner.producer_id.load(Ordering::Relaxed);
             let mut body = json!({
                 fields::PRODUCER_ID: producer_id,
@@ -482,22 +511,21 @@ impl TopicWriter {
                             }
                         }
                         last = Some(Error::Protocol(retry_code.into()));
-                        tokio::time::sleep(backoff(i)).await;
+                        tokio::time::sleep(backoff(attempt)).await;
                         continue;
                     }
                     return Err(Error::Protocol(format!("send: {code}")));
                 }
                 Err(Error::Timeout) => {
                     last = Some(Error::Timeout);
-                    tokio::time::sleep(backoff(i)).await;
+                    tokio::time::sleep(backoff(attempt)).await;
                 }
                 Err(e) => {
                     last = Some(e);
-                    tokio::time::sleep(backoff(i)).await;
+                    tokio::time::sleep(backoff(attempt)).await;
                 }
             }
         }
         Err(last.unwrap_or_else(|| Error::Protocol("send failed".into())))
     }
 }
-

@@ -2,13 +2,13 @@
 
 use crate::wire::{encode_write, err, fields, retryable, types, Frame, Header};
 use crate::{
-    backoff, message_from_frame, Client, Error, Message, Result, Shared, SharedExt,
-    INITIAL_EARLIEST, MODE_EXCLUSIVE,
+    backoff, message_from_frame, retry_deadline, retry_pending, Client, Error, LiveConsumer,
+    Message, Result, Shared, SharedExt, INITIAL_EARLIEST, MODE_EXCLUSIVE,
 };
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, Mutex};
 
 /// Receives from a logical topic (one wire session per physical shard; merged Receive).
 pub struct Consumer {
@@ -34,7 +34,11 @@ impl Client {
         let cid = self.shared.consumer_id_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let inbox = self.shared.register_consumer(cid).await;
         let mut last = None;
-        for i in 0..self.shared.max_retries {
+        let deadline = retry_deadline(self.shared.retry_timeout);
+        let mut i = 0usize;
+        while retry_pending(deadline) {
+            let attempt = i;
+            i += 1;
             let body = json!({
                 fields::TOPIC: topic,
                 fields::SUBSCRIPTION: sub,
@@ -49,7 +53,7 @@ impl Client {
                             if retryable(code) {
                                 let _ = self.shared.migrate_on_not_owner(topic, code).await;
                                 last = Some(Error::Protocol(format!("subscribe: {code}")));
-                                tokio::time::sleep(backoff(i)).await;
+                                tokio::time::sleep(backoff(attempt)).await;
                                 continue;
                             }
                             self.shared.unregister_consumer(cid).await;
@@ -64,6 +68,17 @@ impl Client {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(cid);
                     self.shared.rebind_consumer(cid, echo).await;
+                    self.shared
+                        .remember_consumer(
+                            echo,
+                            LiveConsumer {
+                                topic: topic.into(),
+                                sub: sub.into(),
+                                mode: mode.into(),
+                                last_flow: 0,
+                            },
+                        )
+                        .await;
                     return Ok(TopicReader {
                         shared: Arc::clone(&self.shared),
                         consumer_id: echo,
@@ -72,7 +87,7 @@ impl Client {
                 }
                 Err(e) => {
                     last = Some(e);
-                    tokio::time::sleep(backoff(i)).await;
+                    tokio::time::sleep(backoff(attempt)).await;
                 }
             }
         }
@@ -137,6 +152,7 @@ impl Consumer {
                 p += rem;
             }
             if p > 0 {
+                rd.shared.note_flow(rd.consumer_id, p).await;
                 rd.flow(p).await?;
             }
         }
@@ -160,6 +176,16 @@ impl Consumer {
             .find(|(i, _)| *i == part)
             .ok_or_else(|| Error::Protocol(format!("shard {part} not found")))?;
         rd.ack_cumulative(msg.ledger_id, msg.entry_id as i64).await
+    }
+
+    /// Send CloseConsumer for each shard and drop local readers.
+    ///
+    /// Steps: CloseConsumer on the Client session → clear readers. The Client TCP stays open.
+    pub async fn close(&mut self) {
+        for (_, rd) in self.readers.drain(..) {
+            let _ = rd.shared.close_consumer_wire(rd.consumer_id).await;
+        }
+        self._joins.clear();
     }
 }
 
@@ -185,6 +211,7 @@ impl TopicReader {
     }
 
     pub async fn flow(&self, permits: i32) -> Result<()> {
+        self.shared.ensure_session().await?;
         let id = self.shared.req.fetch_add(1, Ordering::Relaxed) + 1;
         let header = Header {
             type_: types::FLOW.into(),
@@ -202,30 +229,26 @@ impl TopicReader {
     }
 
     pub async fn ack_cumulative(&self, ledger_id: u64, entry_id: i64) -> Result<()> {
-        let id = self.shared.req.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, rx) = oneshot::channel();
-        self.shared.wait.lock().await.insert(id, tx);
-        let header = Header {
-            type_: types::ACK.into(),
-            request_id: id,
-            correlation: None,
-            broker_err: None,
-            body: Some(json!({
-                fields::CONSUMER_ID: self.consumer_id,
-                fields::CUMULATIVE: {
-                    fields::LEDGER_ID: ledger_id,
-                    fields::ENTRY_ID: entry_id
+        let body = json!({
+            fields::CONSUMER_ID: self.consumer_id,
+            fields::CUMULATIVE: {
+                fields::LEDGER_ID: ledger_id,
+                fields::ENTRY_ID: entry_id
+            }
+        });
+        let deadline = retry_deadline(self.shared.retry_timeout);
+        let mut i = 0usize;
+        let mut last = None;
+        while retry_pending(deadline) {
+            match self.shared.round_trip(types::ACK, body.clone(), &[]).await {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    last = Some(e);
+                    tokio::time::sleep(backoff(i)).await;
+                    i += 1;
                 }
-            })),
-        };
-        {
-            let mut w = self.shared.writer.lock().await;
-            encode_write(&mut *w, &header, &[]).await?;
+            }
         }
-        match tokio::time::timeout(self.shared.request_timeout, rx).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) => Err(Error::Protocol("ack channel closed".into())),
-            Err(_) => Err(Error::Timeout),
-        }
+        Err(last.unwrap_or(Error::Timeout))
     }
 }

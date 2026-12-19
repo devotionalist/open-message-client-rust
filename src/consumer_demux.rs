@@ -67,6 +67,26 @@ async fn subscribe_demux_by_consumer_id() {
                     };
                     encode_write(&mut sock, &header, &[]).await.unwrap();
                 }
+                types::CLOSE_CONSUMER => {
+                    let header = Header {
+                        type_: types::CLOSE_CONSUMER_SUCCESS.into(),
+                        request_id: fr.header.request_id,
+                        correlation: None,
+                        broker_err: None,
+                        body: None,
+                    };
+                    encode_write(&mut sock, &header, &[]).await.unwrap();
+                }
+                types::CLOSE_PRODUCER => {
+                    let header = Header {
+                        type_: types::CLOSE_PRODUCER_SUCCESS.into(),
+                        request_id: fr.header.request_id,
+                        correlation: None,
+                        broker_err: None,
+                        body: None,
+                    };
+                    encode_write(&mut sock, &header, &[]).await.unwrap();
+                }
                 _ => {}
             }
         }

@@ -84,6 +84,7 @@ impl Client {
             max_retries: self.shared.max_retries,
             dial_timeout: self.shared.dial_timeout,
             request_timeout: self.shared.request_timeout,
+            retry_timeout: self.shared.retry_timeout,
             disable_batching: self.shared.disable_batching,
             batch_linger: self.shared.batch_linger,
             batch_max_messages: self.shared.batch_max_messages,
