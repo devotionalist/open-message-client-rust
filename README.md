@@ -19,7 +19,6 @@ open-message-client = { git = "https://github.com/devotionalist/open-message-cli
 | Module | Role |
 |---|---|
 | `lib` | Config, Client, Connect, Lookup, Message |
-| `admin` | Topic metadata + physical name mapping |
 | `producer` | `create_producer` / `send` / `send_with_key` |
 | `consumer` | `subscribe` / `flow` / `receive` / `ack` |
 | `router` | Key / round-robin routing |
@@ -34,7 +33,6 @@ use open_message_client::{Client, Config, ProducerOptions};
 
 let mut cfg = Config::default();
 cfg.service_url = "om://proxy.example:6650".into(); // required: Proxy only
-cfg.admin_url = "http://admin.example:8080".into();
 cfg.auth_token = std::env::var("OM_AUTH_TOKEN").unwrap_or_default();
 // Batching ON by default. Opt out: cfg.disable_batching = true;
 let client = Client::connect(cfg).await?;
@@ -53,7 +51,7 @@ co.ack_cumulative(&msg).await?;
 
 ## API (v0.1)
 
-`Client::connect` · `lookup` · `create_producer` / `send` / `send_with_key` / `flush` · `subscribe` / `flow` / `receive` / `ack_cumulative` · `get_num_partitions`
+`Client::connect` · `lookup` · `create_producer` / `send` / `send_with_key` / `flush` · `subscribe` / `flow` / `receive` / `ack_cumulative`
 
 **Retries** (default `max_retries=8`): `NotOwner` / `Fenced` / `Timeout` / `Unavailable` / `QuotaExceeded`.  
 `service_url` **must** be Proxy — do not dial Broker.

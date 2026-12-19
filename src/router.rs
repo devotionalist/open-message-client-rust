@@ -98,11 +98,6 @@ pub fn fnv1a32(data: &[u8]) -> u32 {
     h
 }
 
-/// Physical topic name `{logical}-partition-{i}`.
-pub fn partition_topic(logical: &str, i: usize) -> String {
-    format!("{logical}-partition-{i}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

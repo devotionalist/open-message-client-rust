@@ -4,7 +4,6 @@
 //! reconnecting to the original Proxy URL and restoring live producers/consumers
 //! (parity with open-message-client-go). `service_url` must be Proxy only.
 
-mod admin;
 mod consumer;
 #[cfg(test)]
 mod consumer_demux;
@@ -58,10 +57,8 @@ pub(crate) const INITIAL_EARLIEST: &str = "Earliest";
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Proxy absolute address (`om://host:port` or bare `host:port`). Must not dial Broker data plane.
+    /// Application `Config` does not include an Admin URL.
     pub service_url: String,
-    /// Admin HTTP base for partition metadata (prefer Console/Proxy BFF when available).
-    /// When empty, derived as `http://{service_url host}:8080`.
-    pub admin_url: String,
     pub auth_token: String,
     pub max_retries: usize,
     pub dial_timeout: Duration,
@@ -85,7 +82,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             service_url: "127.0.0.1:6650".into(),
-            admin_url: String::new(),
             auth_token: String::new(),
             max_retries: 8,
             dial_timeout: Duration::from_secs(5),
@@ -184,7 +180,6 @@ pub struct Client {
     shared: Arc<Shared>,
     /// Bootstrap service URL (Proxy) for opening sibling partition clients.
     bootstrap_url: String,
-    admin_url: String,
 }
 
 /// Normalize `service_url` / Lookup brokerUrl to a TCP dial target (`host:port`).
@@ -690,11 +685,9 @@ impl Client {
         *shared.read_task.lock().await = Some(handle);
 
         let bootstrap_url = cfg.service_url.clone();
-        let admin_url = cfg.admin_url.clone();
         let client = Self {
             shared,
             bootstrap_url,
-            admin_url,
         };
         let body = json!({
             fields::PROTOCOL_VERSION: 1,
