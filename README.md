@@ -25,7 +25,7 @@ open-message-client = { git = "https://github.com/devotionalist/open-message-cli
 | `router` | Key / round-robin routing |
 | `wire` | Framing |
 
-`create_producer` / `subscribe` use the **logical topic** on one Proxy session; partition fan-out is handled by Proxy.
+`create_producer` / `subscribe` use the **logical topic** on one Proxy session; partition fan-out is handled by Proxy. The same Client may open multiple producers and consumers; Message frames are demuxed by `consumerId`.
 
 ## Usage
 

@@ -5,13 +5,17 @@
 
 mod admin;
 mod consumer;
+#[cfg(test)]
+mod consumer_demux;
 mod producer;
 mod router;
 mod wire;
 
 pub use consumer::Consumer;
 pub use producer::{Producer, ProducerOptions};
-pub use router::{fnv1a32, MessageRouter, MessageRoutingMode, RoundRobinRouter, SinglePartitionRouter};
+pub use router::{
+    fnv1a32, MessageRouter, MessageRoutingMode, RoundRobinRouter, SinglePartitionRouter,
+};
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -21,11 +25,12 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+/// Per-consumer Message queue depth on one Client session.
+const CONSUMER_INBOX_SIZE: usize = 256;
 use tokio::task::JoinHandle;
-use wire::{
-    decode_read, encode_write, err, fields, retryable, types, Frame, Header,
-};
+use wire::{decode_read, encode_write, err, fields, retryable, types, Frame, Header};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -125,8 +130,8 @@ struct Shared {
     writer: Mutex<WriteHalf<TcpStream>>,
     read_task: Mutex<Option<JoinHandle<()>>>,
     wait: Mutex<HashMap<u64, oneshot::Sender<Frame>>>,
-    inbox_tx: mpsc::Sender<Frame>,
-    inbox_rx: Mutex<mpsc::Receiver<Frame>>,
+    /// consumerId → Message frames for that consumer on this connection.
+    consumers: Mutex<HashMap<u64, mpsc::Sender<Frame>>>,
     req: AtomicU64,
     /// Pulsar-style: client-generated ids, unique within this client process / connection usage.
     producer_id_gen: AtomicU64,
@@ -337,13 +342,11 @@ impl Client {
                 "service_url required (Proxy host:port)".into(),
             ));
         }
-        let stream =
-            tokio::time::timeout(cfg.dial_timeout, TcpStream::connect(&cfg.service_url))
-                .await
-                .map_err(|_| Error::Timeout)?
-                .map_err(Error::Io)?;
+        let stream = tokio::time::timeout(cfg.dial_timeout, TcpStream::connect(&cfg.service_url))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(Error::Io)?;
         let (reader, writer) = tokio::io::split(stream);
-        let (inbox_tx, inbox_rx) = mpsc::channel(256);
         let batch_max_messages = if cfg.batching() {
             cfg.batch_max_messages_effective()
         } else {
@@ -358,8 +361,7 @@ impl Client {
             writer: Mutex::new(writer),
             read_task: Mutex::new(None),
             wait: Mutex::new(HashMap::new()),
-            inbox_tx,
-            inbox_rx: Mutex::new(inbox_rx),
+            consumers: Mutex::new(HashMap::new()),
             req: AtomicU64::new(0),
             producer_id_gen: AtomicU64::new(0),
             consumer_id_gen: AtomicU64::new(0),
@@ -399,42 +401,84 @@ impl Client {
     pub async fn lookup(&self, topic: &str) -> Result<String> {
         self.shared.lookup(topic).await
     }
-
-
-
-    /// Receive next pushed Message frame (shared connection inbox; used by consumer pumps).
-    pub(crate) async fn receive(&self) -> Result<Message> {
-        self.shared.receive_message().await
-    }
 }
 
 impl Shared {
-    /// Pop the next Message frame from the connection inbox.
-    pub(crate) async fn receive_message(self: &Arc<Self>) -> Result<Message> {
-        let mut rx = self.inbox_rx.lock().await;
-        let fr = rx
-            .recv()
-            .await
-            .ok_or_else(|| Error::Protocol("inbox closed".into()))?;
-        let body = fr.header.body.unwrap_or(Value::Null);
-        let batch_index = body
-            .get(fields::BATCH_INDEX)
+    /// Allocate the Message queue for `consumer_id` before Subscribe is sent.
+    ///
+    /// Steps:
+    /// 1. Create a bounded channel of [`CONSUMER_INBOX_SIZE`].
+    /// 2. Store the sender under `consumer_id` so the read loop can demux later Message frames.
+    /// 3. Return the receiver to the TopicReader that will drain this consumer.
+    ///
+    /// Registering before Subscribe closes the race where a push arrives with SubscribeSuccess.
+    /// Call once per Subscribe attempt group; a second call for the same id replaces the queue.
+    pub(crate) async fn register_consumer(&self, consumer_id: u64) -> mpsc::Receiver<Frame> {
+        let mut map = self.consumers.lock().await;
+        let (tx, rx) = mpsc::channel(CONSUMER_INBOX_SIZE);
+        map.insert(consumer_id, tx);
+        rx
+    }
+
+    /// Move the Message queue when SubscribeSuccess echoes a different consumer id.
+    ///
+    /// Steps: no-op when `new_id` is 0 or equal to `old_id`; otherwise re-key the sender.
+    pub(crate) async fn rebind_consumer(&self, old_id: u64, new_id: u64) {
+        if new_id == 0 || new_id == old_id {
+            return;
+        }
+        let mut map = self.consumers.lock().await;
+        if let Some(tx) = map.remove(&old_id) {
+            map.insert(new_id, tx);
+        }
+    }
+
+    /// Drop the Message queue for `consumer_id` after Subscribe fails.
+    pub(crate) async fn unregister_consumer(&self, consumer_id: u64) {
+        self.consumers.lock().await.remove(&consumer_id);
+    }
+
+    /// Route one Message frame to the queue registered for body `consumerId`.
+    ///
+    /// Steps:
+    /// 1. Read `consumerId` from the frame body (missing → 0).
+    /// 2. Look up that consumer's sender; drop the frame when none is registered.
+    /// 3. Await send so a full per-consumer queue applies connection backpressure.
+    async fn deliver_message(&self, fr: Frame) {
+        let cid = fr
+            .header
+            .body
+            .as_ref()
+            .and_then(|b| b.get(fields::CONSUMER_ID))
             .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-        Ok(Message {
-            ledger_id: body
-                .get(fields::LEDGER_ID)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            entry_id: body
-                .get(fields::ENTRY_ID)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            batch_index,
-            payload: fr.payload,
-            topic: None,
-            partition: None,
-        })
+            .unwrap_or(0);
+        let tx = self.consumers.lock().await.get(&cid).cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(fr).await;
+        }
+    }
+}
+
+/// Decode a Message frame into the public [`Message`] shape (ledger/entry/batchIndex + payload).
+pub(crate) fn message_from_frame(fr: Frame) -> Message {
+    let body = fr.header.body.unwrap_or(Value::Null);
+    let batch_index = body
+        .get(fields::BATCH_INDEX)
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    Message {
+        ledger_id: body
+            .get(fields::LEDGER_ID)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        entry_id: body
+            .get(fields::ENTRY_ID)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        batch_index,
+        payload: fr.payload,
+        topic: None,
+        partition: None,
     }
 }
 
@@ -443,7 +487,7 @@ async fn read_loop(mut reader: ReadHalf<TcpStream>, shared: Arc<Shared>) {
         match decode_read(&mut reader).await {
             Ok(fr) => {
                 if fr.header.type_ == types::MESSAGE {
-                    let _ = shared.inbox_tx.send(fr).await;
+                    shared.deliver_message(fr).await;
                     continue;
                 }
                 let id = fr.header.request_id;

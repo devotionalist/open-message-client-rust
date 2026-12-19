@@ -1,11 +1,14 @@
 //! Consumer API and per-topic wire reader.
 
-use crate::wire::{encode_write, err, fields, retryable, types, Header};
-use crate::{backoff, Client, Error, Message, Result, Shared, SharedExt, MODE_EXCLUSIVE, INITIAL_EARLIEST};
+use crate::wire::{encode_write, err, fields, retryable, types, Frame, Header};
+use crate::{
+    backoff, message_from_frame, Client, Error, Message, Result, Shared, SharedExt,
+    INITIAL_EARLIEST, MODE_EXCLUSIVE,
+};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 /// Receives from a logical topic (one wire session per physical shard; merged Receive).
 pub struct Consumer {
@@ -23,8 +26,13 @@ impl Client {
         sub: &str,
         mode: &str,
     ) -> Result<TopicReader> {
-        let mode = if mode.is_empty() { MODE_EXCLUSIVE } else { mode };
+        let mode = if mode.is_empty() {
+            MODE_EXCLUSIVE
+        } else {
+            mode
+        };
         let cid = self.shared.consumer_id_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let inbox = self.shared.register_consumer(cid).await;
         let mut last = None;
         for i in 0..self.shared.max_retries {
             let body = json!({
@@ -44,6 +52,7 @@ impl Client {
                                 tokio::time::sleep(backoff(i)).await;
                                 continue;
                             }
+                            self.shared.unregister_consumer(cid).await;
                             return Err(Error::Protocol(format!("subscribe: {code}")));
                         }
                     }
@@ -54,9 +63,11 @@ impl Client {
                         .and_then(|b| b.get(fields::CONSUMER_ID))
                         .and_then(|v| v.as_u64())
                         .unwrap_or(cid);
+                    self.shared.rebind_consumer(cid, echo).await;
                     return Ok(TopicReader {
                         shared: Arc::clone(&self.shared),
                         consumer_id: echo,
+                        inbox: Arc::new(Mutex::new(inbox)),
                     });
                 }
                 Err(e) => {
@@ -65,6 +76,7 @@ impl Client {
                 }
             }
         }
+        self.shared.unregister_consumer(cid).await;
         Err(last.unwrap_or_else(|| Error::Protocol("subscribe failed".into())))
     }
 
@@ -76,10 +88,10 @@ impl Client {
         let rd = self.create_topic_reader(topic, sub, mode).await?;
         let tx2 = tx.clone();
         let topic2 = topic.to_string();
-        let shared = Arc::clone(&self.shared);
+        let pump = rd.clone();
         let join = tokio::spawn(async move {
             loop {
-                match shared.receive_message().await {
+                match pump.recv_message().await {
                     Ok(mut msg) => {
                         msg.partition = Some(0);
                         msg.topic = Some(topic2.clone());
@@ -151,13 +163,27 @@ impl Consumer {
     }
 }
 
-
+#[derive(Clone)]
 pub(crate) struct TopicReader {
     shared: Arc<Shared>,
     consumer_id: u64,
+    inbox: Arc<Mutex<mpsc::Receiver<Frame>>>,
 }
 
 impl TopicReader {
+    /// Wait for the next Message addressed to this consumerId.
+    ///
+    /// Steps: pop one frame from this reader's inbox; map ledger/entry/batchIndex + payload.
+    /// Returns a protocol error when the connection drops the sender.
+    pub async fn recv_message(&self) -> Result<Message> {
+        let mut rx = self.inbox.lock().await;
+        let fr = rx
+            .recv()
+            .await
+            .ok_or_else(|| Error::Protocol("consumer inbox closed".into()))?;
+        Ok(message_from_frame(fr))
+    }
+
     pub async fn flow(&self, permits: i32) -> Result<()> {
         let id = self.shared.req.fetch_add(1, Ordering::Relaxed) + 1;
         let header = Header {
@@ -203,4 +229,3 @@ impl TopicReader {
         }
     }
 }
-
