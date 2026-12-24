@@ -1,5 +1,7 @@
 # open-message-client-rust
 
+[![ci](https://github.com/devotionalist/open-message-client-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/devotionalist/open-message-client-rust/actions/workflows/ci.yml?query=branch%3Amain)
+
 open-message official **Rust** client (OM framing over TCP / Tokio).
 
 Sibling SDK: [go](https://github.com/devotionalist/open-message-client-go).
