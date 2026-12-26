@@ -26,6 +26,7 @@ pub struct RoundRobinRouter {
 
 impl RoundRobinRouter {
     pub fn new(batching: bool, partition_switch_ms: u64, start_idx: usize) -> Self {
+        // Default sticky window is 10ms, matching default produce linger.
         let partition_switch_ms = if batching && partition_switch_ms == 0 {
             10
         } else {

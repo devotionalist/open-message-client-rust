@@ -1,16 +1,20 @@
 //! Consumer API and per-topic wire reader.
 
+use crate::entry::{is_packed_batch_payload, parse_ack_set, unpack_stored_entry};
 use crate::producer::Producer;
 use crate::wire::{
-    dlq_props, encode_write, err, fields, retryable, types, Frame, Header, DEFAULT_MAX_REDELIVER_COUNT,
+    dlq_props, encode_write, err, fields, retryable, types, Frame, Header, ACK_GROUP_MAX_MESSAGES,
+    ACK_GROUP_TIME_MS, DEFAULT_MAX_REDELIVER_COUNT,
 };
 use crate::{
-    backoff, message_from_frame, retry_deadline, retry_pending, Client, Error, LiveConsumer, Message,
-    Result, Shared, SharedExt, INITIAL_EARLIEST, MODE_EXCLUSIVE,
+    backoff, message_from_frame, retry_deadline, retry_pending, Client, Error, LiveConsumer,
+    Message, Result, Shared, SharedExt, CONSUMER_INBOX_SIZE, INITIAL_EARLIEST, MODE_EXCLUSIVE,
 };
 use serde_json::json;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
 const MODE_SHARED: &str = "Shared";
@@ -47,6 +51,7 @@ pub struct Consumer {
     mode: String,
     dlq: Option<DeadLetterPolicy>,
     dlq_producer: Option<Producer>,
+    acks: Arc<Mutex<AckBuf>>,
 }
 
 impl Client {
@@ -129,6 +134,7 @@ impl Client {
                         shared: Arc::clone(&self.shared),
                         consumer_id: echo,
                         inbox: Arc::new(Mutex::new(inbox)),
+                        pending: Arc::new(Mutex::new(VecDeque::new())),
                     });
                 }
                 Err(e) => {
@@ -201,7 +207,7 @@ impl Client {
         } else {
             mode
         };
-        let (tx, rx) = mpsc::channel::<Result<Message>>(64);
+        let (tx, rx) = mpsc::channel::<Result<Message>>(CONSUMER_INBOX_SIZE);
         let rd = self.create_topic_reader(topic, sub, mode).await?;
         let tx2 = tx.clone();
         let topic2 = topic.to_string();
@@ -224,14 +230,26 @@ impl Client {
             }
         });
         drop(tx);
+        let acks = Arc::new(Mutex::new(AckBuf::default()));
+        let flush_acks = Arc::clone(&acks);
+        let flush_rd = rd.clone();
+        let flush_mode = mode.to_string();
+        let ack_join = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(ACK_GROUP_TIME_MS));
+            loop {
+                tick.tick().await;
+                let _ = flush_ack_buf(&flush_rd, &flush_mode, &flush_acks, false).await;
+            }
+        });
         Ok(Consumer {
             readers: vec![(0, rd)],
             _clients: Vec::new(),
             inbox_rx: rx,
-            _joins: vec![join],
+            _joins: vec![join, ack_join],
             mode: mode.into(),
             dlq,
             dlq_producer,
+            acks,
         })
     }
 }
@@ -281,6 +299,7 @@ impl Consumer {
                         return Err(e);
                     }
                     self.ack_after_dead_letter(&msg).await?;
+                    self.flush_acks(true).await?;
                     continue;
                 }
             }
@@ -321,20 +340,43 @@ impl Consumer {
     }
 
     pub async fn ack_cumulative(&self, msg: &Message) -> Result<()> {
-        let rd = self.reader_for(msg)?;
-        rd.ack_cumulative(msg.ledger_id, msg.entry_id as i64).await
+        // Packed Exclusive: hold the cumulative mark until the last unpacked index.
+        if let Some(i) = msg.batch_index {
+            if i + 1 < msg.num_messages.max(1) {
+                return Ok(());
+            }
+        }
+        {
+            let mut buf = self.acks.lock().await;
+            buf.note_cumulative(msg);
+        }
+        self.flush_acks(false).await
     }
 
     /// Individual ack of one MessageID (required for Shared / Key_Shared).
     pub async fn ack_individual(&self, msg: &Message) -> Result<()> {
-        let rd = self.reader_for(msg)?;
-        rd.ack_individual(msg.ledger_id, msg.entry_id as i64).await
+        {
+            let mut buf = self.acks.lock().await;
+            buf.note_individual(msg);
+        }
+        self.flush_acks(false).await
+    }
+
+    /// Flush grouped Acks when the 100 ms / 1000-message window is full, or always when `force`.
+    async fn flush_acks(&self, force: bool) -> Result<()> {
+        let rd = self
+            .readers
+            .first()
+            .map(|(_, rd)| rd)
+            .ok_or_else(|| Error::Protocol("consumer closed".into()))?;
+        flush_ack_buf(rd, &self.mode, &self.acks, force).await
     }
 
     /// Ask the Broker to redeliver `msg`.
     pub async fn nack(&self, msg: &Message) -> Result<()> {
         let rd = self.reader_for(msg)?;
-        rd.nack(msg.ledger_id, msg.entry_id, msg.redelivery).await
+        rd.nack(msg.ledger_id, msg.entry_id, msg.redelivery, msg.batch_index)
+            .await
     }
 
     fn reader_for(&self, msg: &Message) -> Result<&TopicReader> {
@@ -350,9 +392,14 @@ impl Consumer {
 
     /// Send CloseConsumer for each shard and drop local readers.
     ///
-    /// Steps: CloseConsumer on the Client session → close DLQ producer → clear readers.
+    /// Steps:
+    /// 1. Flush grouped Acks while readers are still open.
+    /// 2. CloseConsumer on the Client session.
+    /// 3. Close the DLQ producer and drop readers.
+    ///
     /// The Client TCP stays open.
     pub async fn close(&mut self) {
+        let _ = self.flush_acks(true).await;
         for (_, rd) in self.readers.drain(..) {
             let _ = rd.shared.close_consumer_wire(rd.consumer_id).await;
         }
@@ -368,20 +415,65 @@ pub(crate) struct TopicReader {
     shared: Arc<Shared>,
     consumer_id: u64,
     inbox: Arc<Mutex<mpsc::Receiver<Frame>>>,
+    pending: Arc<Mutex<VecDeque<Message>>>,
 }
 
 impl TopicReader {
-    /// Wait for the next Message addressed to this consumerId.
+    /// Wait for the next business message addressed to this consumerId.
     ///
-    /// Steps: pop one frame from this reader's inbox; map ledger/entry/batchIndex + payload.
-    /// Returns a protocol error when the connection drops the sender.
+    /// Steps:
+    /// 1. Return a queued unpacked message when `pending` is non-empty.
+    /// 2. Pop one wire `Message` frame from this reader's inbox.
+    /// 3. Packed `OMB1`/`OMB2`: unpack locally, skip `ackSet` indexes, queue the rest.
+    /// 4. Singles: return one [`Message`] with header + payload.
+    ///
+    /// Returns a protocol error when the connection drops the sender or unpack fails.
     pub async fn recv_message(&self) -> Result<Message> {
-        let mut rx = self.inbox.lock().await;
-        let fr = rx
-            .recv()
-            .await
-            .ok_or_else(|| Error::Protocol("consumer inbox closed".into()))?;
-        Ok(message_from_frame(fr))
+        loop {
+            if let Some(msg) = self.pending.lock().await.pop_front() {
+                return Ok(msg);
+            }
+            let fr = {
+                let mut rx = self.inbox.lock().await;
+                rx.recv()
+                    .await
+                    .ok_or_else(|| Error::Protocol("consumer inbox closed".into()))?
+            };
+            if is_packed_batch_payload(&fr.payload) {
+                let base = message_from_frame(Frame {
+                    header: fr.header.clone(),
+                    payload: Vec::new(),
+                });
+                let ack_set: HashSet<u32> =
+                    parse_ack_set(fr.header.body.as_ref().unwrap_or(&serde_json::Value::Null))
+                        .into_iter()
+                        .collect();
+                let msgs = unpack_stored_entry(&fr.payload)?;
+                let n = msgs.len().max(1) as u32;
+                let mut q = self.pending.lock().await;
+                for (i, stored) in msgs.into_iter().enumerate() {
+                    let i = i as u32;
+                    if ack_set.contains(&i) {
+                        continue;
+                    }
+                    q.push_back(Message {
+                        ledger_id: base.ledger_id,
+                        entry_id: base.entry_id,
+                        batch_index: Some(i),
+                        num_messages: n,
+                        payload: stored.payload,
+                        header: stored.header,
+                        topic: None,
+                        partition: None,
+                        redelivery: base.redelivery,
+                    });
+                }
+                continue;
+            }
+            let mut msg = message_from_frame(fr);
+            msg.num_messages = 1;
+            return Ok(msg);
+        }
     }
 
     pub async fn flow(&self, permits: i32) -> Result<()> {
@@ -413,13 +505,21 @@ impl TopicReader {
         self.ack_round_trip(body).await
     }
 
-    pub async fn ack_individual(&self, ledger_id: u64, entry_id: i64) -> Result<()> {
-        let body = json!({
-            fields::CONSUMER_ID: self.consumer_id,
-            fields::INDIVIDUAL: [{
+    pub async fn ack_individual(&self, items: &[(u64, i64, Option<u32>)]) -> Result<()> {
+        let mut inds = Vec::with_capacity(items.len());
+        for (ledger_id, entry_id, batch_index) in items {
+            let mut one = json!({
                 fields::LEDGER_ID: ledger_id,
                 fields::ENTRY_ID: entry_id
-            }]
+            });
+            if let Some(i) = batch_index {
+                one[fields::BATCH_INDEX] = json!(i);
+            }
+            inds.push(one);
+        }
+        let body = json!({
+            fields::CONSUMER_ID: self.consumer_id,
+            fields::INDIVIDUAL: inds
         });
         self.ack_round_trip(body).await
     }
@@ -441,20 +541,30 @@ impl TopicReader {
         Err(last.unwrap_or(Error::Timeout))
     }
 
-    pub async fn nack(&self, ledger_id: u64, entry_id: u64, redelivery: u32) -> Result<()> {
+    pub async fn nack(
+        &self,
+        ledger_id: u64,
+        entry_id: u64,
+        redelivery: u32,
+        batch_index: Option<u32>,
+    ) -> Result<()> {
         self.shared.ensure_session().await?;
         let id = self.shared.req.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut body = json!({
+            fields::CONSUMER_ID: self.consumer_id,
+            fields::LEDGER_ID: ledger_id,
+            fields::ENTRY_ID: entry_id,
+            fields::REDELIVERY: redelivery
+        });
+        if let Some(i) = batch_index {
+            body[fields::BATCH_INDEX] = json!(i);
+        }
         let header = Header {
             type_: types::NACK.into(),
             request_id: id,
             correlation: None,
             broker_err: None,
-            body: Some(json!({
-                fields::CONSUMER_ID: self.consumer_id,
-                fields::LEDGER_ID: ledger_id,
-                fields::ENTRY_ID: entry_id,
-                fields::REDELIVERY: redelivery
-            })),
+            body: Some(body),
         };
         let mut w = self.shared.writer.lock().await;
         encode_write(&mut *w, &header, &[]).await?;
@@ -464,4 +574,77 @@ impl TopicReader {
     async fn close_wire(&mut self) {
         let _ = self.shared.close_consumer_wire(self.consumer_id).await;
     }
+}
+
+/// In-memory Ack grouping window (Pulsar `acknowledgmentGroupTime` / `maxAcknowledgmentGroupSize`).
+#[derive(Default)]
+struct AckBuf {
+    individual: Vec<(u64, i64, Option<u32>)>,
+    cumulative: Option<(u64, i64)>,
+    opened: Option<Instant>,
+}
+
+impl AckBuf {
+    fn note_individual(&mut self, msg: &Message) {
+        if self.opened.is_none() {
+            self.opened = Some(Instant::now());
+        }
+        self.individual
+            .push((msg.ledger_id, msg.entry_id as i64, msg.batch_index));
+    }
+
+    fn note_cumulative(&mut self, msg: &Message) {
+        if self.opened.is_none() {
+            self.opened = Some(Instant::now());
+        }
+        self.cumulative = Some((msg.ledger_id, msg.entry_id as i64));
+    }
+
+    fn len(&self) -> usize {
+        self.individual.len() + usize::from(self.cumulative.is_some())
+    }
+
+    fn due(&self, force: bool) -> bool {
+        if self.len() == 0 {
+            return false;
+        }
+        if force || self.len() >= ACK_GROUP_MAX_MESSAGES {
+            return true;
+        }
+        self.opened
+            .map(|t| t.elapsed() >= Duration::from_millis(ACK_GROUP_TIME_MS))
+            .unwrap_or(false)
+    }
+}
+
+/// Purpose: Send grouped Acks when the window is full, due, or `force`.
+///
+/// Steps:
+/// 1. Lock the buffer; return when nothing is due.
+/// 2. Drain individual items and the latest cumulative position.
+/// 3. Shared / Key_Shared write one `Ack` with `individual[]`; Exclusive / Failover write cumulative.
+async fn flush_ack_buf(
+    rd: &TopicReader,
+    mode: &str,
+    acks: &Arc<Mutex<AckBuf>>,
+    force: bool,
+) -> Result<()> {
+    let (individual, cumulative) = {
+        let mut buf = acks.lock().await;
+        if !buf.due(force) {
+            return Ok(());
+        }
+        let individual = std::mem::take(&mut buf.individual);
+        let cumulative = buf.cumulative.take();
+        buf.opened = None;
+        (individual, cumulative)
+    };
+    if mode == MODE_SHARED || mode == MODE_KEY_SHARED {
+        if !individual.is_empty() {
+            rd.ack_individual(&individual).await?;
+        }
+    } else if let Some((lid, eid)) = cumulative {
+        rd.ack_cumulative(lid, eid).await?;
+    }
+    Ok(())
 }

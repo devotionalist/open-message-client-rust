@@ -65,6 +65,10 @@ pub mod fields {
     pub const LEDGER_ID: &str = "ledgerId";
     pub const ENTRY_ID: &str = "entryId";
     pub const BATCH_INDEX: &str = "batchIndex";
+    /// Packed `Message` / Ack: already-acked `batchIndex` values the client must skip.
+    pub const ACK_SET: &str = "ackSet";
+    /// Packed consume `Message`: number of business messages inside the payload.
+    pub const NUM_MESSAGES: &str = "numMessages";
     pub const MESSAGES: &str = "messages";
     pub const RESULTS: &str = "results";
     pub const PAYLOAD_LEN: &str = "payloadLen";
@@ -87,6 +91,10 @@ pub mod dlq_props {
 
 /// Default client DLQ `maxRedeliverCount` when the policy omits the limit.
 pub const DEFAULT_MAX_REDELIVER_COUNT: u32 = 16;
+/// Pulsar `acknowledgmentGroupTime` default, in milliseconds.
+pub const ACK_GROUP_TIME_MS: u64 = 100;
+/// Pulsar `maxAcknowledgmentGroupSize` default.
+pub const ACK_GROUP_MAX_MESSAGES: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

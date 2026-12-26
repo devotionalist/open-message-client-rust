@@ -7,6 +7,7 @@
 mod consumer;
 #[cfg(test)]
 mod consumer_demux;
+mod entry;
 mod producer;
 #[cfg(test)]
 mod reconnect;
@@ -31,8 +32,8 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-/// Per-consumer Message queue depth on one Client session.
-const CONSUMER_INBOX_SIZE: usize = 256;
+/// Per-consumer Message queue depth on one Client session (Pulsar `receiverQueueSize`).
+pub(crate) const CONSUMER_INBOX_SIZE: usize = 1000;
 use tokio::task::JoinHandle;
 use wire::{decode_read, encode_write, err, fields, retryable, types, Frame, Header};
 
@@ -69,14 +70,16 @@ pub struct Config {
     pub disable_batching: bool,
     /// Auto-flush window when batching (default 10ms).
     pub batch_linger: Duration,
-    /// Max messages per BatchSend (default 32 when batching).
+    /// Max messages per BatchSend (Pulsar default 1000 when batching).
     pub batch_max_messages: usize,
-    /// Max total payload bytes per BatchSend (`0` = unlimited).
+    /// Max total payload bytes per BatchSend (Pulsar default 128 KiB; `0` after
+    /// [`Config::default`] is replaced with that default when batching is on).
     pub batch_max_bytes: usize,
 }
 
 const DEFAULT_BATCH_LINGER_MS: u64 = 10;
-const DEFAULT_BATCH_MAX_MESSAGES: usize = 32;
+const DEFAULT_BATCH_MAX_MESSAGES: usize = 1000;
+const DEFAULT_BATCH_MAX_BYTES: usize = 128 * 1024;
 
 impl Default for Config {
     fn default() -> Self {
@@ -90,7 +93,7 @@ impl Default for Config {
             disable_batching: false,
             batch_linger: Duration::from_millis(DEFAULT_BATCH_LINGER_MS),
             batch_max_messages: DEFAULT_BATCH_MAX_MESSAGES,
-            batch_max_bytes: 0,
+            batch_max_bytes: DEFAULT_BATCH_MAX_BYTES,
         }
     }
 }
@@ -106,6 +109,9 @@ impl Config {
         }
         if self.batch_max_messages == 0 {
             self.batch_max_messages = DEFAULT_BATCH_MAX_MESSAGES;
+        }
+        if self.batch_max_bytes == 0 {
+            self.batch_max_bytes = DEFAULT_BATCH_MAX_BYTES;
         }
     }
 
@@ -797,6 +803,10 @@ pub(crate) fn message_from_frame(fr: Frame) -> Message {
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
         batch_index,
+        num_messages: body
+            .get(fields::NUM_MESSAGES)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as u32,
         payload: fr.payload,
         header: header_from_body(&body),
         topic: None,
@@ -888,6 +898,8 @@ pub struct Message {
     pub ledger_id: u64,
     pub entry_id: u64,
     pub batch_index: Option<u32>,
+    /// Unpacked business-message count of the originating ledger entry (`1` for singles).
+    pub num_messages: u32,
     pub payload: Vec<u8>,
     /// Persisted message header (empty when the producer sent none).
     pub header: MessageHeader,

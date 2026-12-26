@@ -8,7 +8,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cfg.service_url = env::var("OM_SERVICE_URL").unwrap_or_else(|_| "127.0.0.1:6650".into());
     cfg.auth_token = env::var("OM_AUTH_TOKEN").unwrap_or_default();
     cfg.request_timeout = Duration::from_secs(20);
-    // Batching is ON by default (linger 10ms, max 32). Opt out:
+    // Batching is ON by default (linger 10ms, max 1000 / 128 KiB). Opt out:
     // cfg.disable_batching = true;
 
     let topic = env::var("OM_TOPIC").unwrap_or_else(|_| "public/default/demo-rust".into());
